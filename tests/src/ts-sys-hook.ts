@@ -1,4 +1,4 @@
-import { beforeEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "assert";
 import fs from "fs";
 import os from "os";
@@ -14,6 +14,7 @@ import { svelteVersion } from "../../src/parser/svelte-version.js";
 import {
   _patchTsSysForTesting,
   _resetTranslationCacheForTesting,
+  _setVerboseForTesting,
   rememberParserOptions,
 } from "../../src/ts-sys-hook.js";
 
@@ -135,6 +136,19 @@ function withoutHookWarnings<T>(body: () => T): T {
   return interceptHookWarnings(body).result;
 }
 
+/**
+ * The environment of a child process that imports the parser. `undefined`
+ * runs it without `SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK`, even when
+ * this process has it, as the `=0` CI job does.
+ */
+function childEnv(hookFlag: string | undefined): NodeJS.ProcessEnv {
+  // eslint-disable-next-line no-process-env -- isolate the hook in a subprocess
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (hookFlag === undefined)
+    delete env.SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK;
+  else env.SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK = hookFlag;
+  return env;
+}
 const DEFAULT_EVENTS_TYPE =
   "{ [evt: string]: typeof globalThis extends { CustomEvent: { prototype: infer E } } ? E : any }";
 
@@ -1981,9 +1995,35 @@ describe("ts.sys `X.svelte.ts` companion (unit)", () => {
 });
 
 describe("ts.sys companion name collision warning", () => {
+  let previousVerbose = false;
   beforeEach(() => {
     // Also re-arms the once-per-process warning flag.
     _resetTranslationCacheForTesting();
+    // Warnings are only printed with `=1`.
+    previousVerbose = _setVerboseForTesting(true);
+  });
+  afterEach(() => {
+    _setVerboseForTesting(previousVerbose);
+  });
+
+  it("prints nothing without `=1`", () => {
+    _setVerboseForTesting(false);
+    withTempSvelteFile(TS_SCRIPT, (sveltePath) => {
+      const companion = `${sveltePath}.ts`;
+      fs.writeFileSync(companion, "export const x = 1;\n", "utf-8");
+      const sys = {
+        readFile: (p: string) => fs.readFileSync(p, "utf-8"),
+        fileExists: (p: string) => fs.existsSync(p),
+      };
+      _patchTsSysForTesting(sys);
+      rememberParserOptions(makeParserOptions(sveltePath));
+      const warnings = captureWarnings(() => {
+        sys.fileExists(companion);
+        sys.readFile(companion);
+      });
+      assert.deepStrictEqual(warnings, []);
+      assert.strictEqual(sys.readFile(companion), "export const x = 1;\n");
+    });
   });
 
   it("warns exactly once when a real `X.svelte.ts` shadows `X.svelte`", () => {
@@ -2959,18 +2999,20 @@ describe("component export adversarial regressions", () => {
   });
 });
 
-describe("public parser API with the experimental hook", () => {
-  it("resolves imported types before and after the first Svelte parse", () => {
-    // Isolate the permanent ts.sys patch and TypeScript program caches from the
-    // unit suites. This exercises the real typescript-eslint host, not a mock.
-    const child = spawnSync(
-      process.execPath,
-      [
-        "--import",
-        "tsx/esm",
-        "--input-type=module",
-        "-e",
-        `
+// Both the default and `=1` install the hook at import. `=1` only adds warnings.
+for (const hookFlag of [undefined, "1"]) {
+  describe(`public parser API with the hook (${hookFlag === undefined ? "default" : "=1"})`, () => {
+    it("resolves imported types before and after the first Svelte parse", () => {
+      // Isolate the permanent ts.sys patch and TypeScript program caches from the
+      // unit suites. This exercises the real typescript-eslint host, not a mock.
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx/esm",
+          "--input-type=module",
+          "-e",
+          `
       import assert from "node:assert/strict";
       import fs from "node:fs";
       import os from "node:os";
@@ -3004,38 +3046,34 @@ describe("public parser API with the experimental hook", () => {
         fs.rmSync(dir, { recursive: true, force: true });
       }
     `,
-      ],
-      {
-        encoding: "utf8",
-        timeout: 30000,
-        env: {
-          // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
-          ...process.env,
-          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+        ],
+        {
+          encoding: "utf8",
+          timeout: 30000,
+          env: childEnv(hookFlag),
         },
-      },
-    );
-    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
-    assert.ifError(child.error);
-  });
+      );
+      assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+      assert.ifError(child.error);
+    });
 
-  // `projects` adds a tsconfig that does not hold the component. Its program
-  // must not be built, as that rebuilt every program for each refresh.
-  // `linked` imports the component from a workspace package linked into
-  // `node_modules`, which must refresh the same as a relative import.
-  const refreshCases = ["project", "projects", "projectService"].flatMap(
-    (mode) => [false, true].map((linked) => [mode, linked] as const),
-  );
-  for (const [mode, linked] of refreshCases) {
-    it(`refreshes the component and its importers after an edit, saved or not (${mode}${linked ? ", linked package" : ""})`, () => {
-      const child = spawnSync(
-        process.execPath,
-        [
-          "--import",
-          "tsx/esm",
-          "--input-type=module",
-          "-e",
-          `
+    // `projects` adds a tsconfig that does not hold the component. Its program
+    // must not be built, as that rebuilt every program for each refresh.
+    // `linked` imports the component from a workspace package linked into
+    // `node_modules`, which must refresh the same as a relative import.
+    const refreshCases = ["project", "projects", "projectService"].flatMap(
+      (mode) => [false, true].map((linked) => [mode, linked] as const),
+    );
+    for (const [mode, linked] of refreshCases) {
+      it(`refreshes the component and its importers after an edit, saved or not (${mode}${linked ? ", linked package" : ""})`, () => {
+        const child = spawnSync(
+          process.execPath,
+          [
+            "--import",
+            "tsx/esm",
+            "--input-type=module",
+            "-e",
+            `
       import assert from "node:assert/strict";
       import fs from "node:fs";
       import os from "node:os";
@@ -3114,31 +3152,27 @@ describe("public parser API with the experimental hook", () => {
         fs.rmSync(path.dirname(dir), { recursive: true, force: true });
       }
     `,
-        ],
-        {
-          encoding: "utf8",
-          timeout: 30000,
-          env: {
-            // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
-            ...process.env,
-            SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+          ],
+          {
+            encoding: "utf8",
+            timeout: 30000,
+            env: childEnv(hookFlag),
           },
-        },
-      );
-      assert.strictEqual(child.status, 0, child.stdout + child.stderr);
-      assert.ifError(child.error);
-    });
-  }
+        );
+        assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+        assert.ifError(child.error);
+      });
+    }
 
-  it("updates importers in a tsconfig that holds no linted component after an unsaved edit", () => {
-    const child = spawnSync(
-      process.execPath,
-      [
-        "--import",
-        "tsx/esm",
-        "--input-type=module",
-        "-e",
-        `
+    it("updates importers in a tsconfig that holds no linted component after an unsaved edit", () => {
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx/esm",
+          "--input-type=module",
+          "-e",
+          `
       import assert from "node:assert/strict";
       import fs from "node:fs";
       import os from "node:os";
@@ -3176,30 +3210,26 @@ describe("public parser API with the experimental hook", () => {
         fs.rmSync(dir, { recursive: true, force: true });
       }
     `,
-      ],
-      {
-        encoding: "utf8",
-        timeout: 30000,
-        env: {
-          // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
-          ...process.env,
-          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+        ],
+        {
+          encoding: "utf8",
+          timeout: 30000,
+          env: childEnv(hookFlag),
         },
-      },
-    );
-    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
-    assert.ifError(child.error);
-  });
+      );
+      assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+      assert.ifError(child.error);
+    });
 
-  it("refreshes a companion when another reader got a different code", () => {
-    const child = spawnSync(
-      process.execPath,
-      [
-        "--import",
-        "tsx/esm",
-        "--input-type=module",
-        "-e",
-        `
+    it("refreshes a companion when another reader got a different code", () => {
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx/esm",
+          "--input-type=module",
+          "-e",
+          `
       import assert from "node:assert/strict";
       import fs from "node:fs";
       import os from "node:os";
@@ -3242,30 +3272,26 @@ describe("public parser API with the experimental hook", () => {
         fs.rmSync(dir, { recursive: true, force: true });
       }
     `,
-      ],
-      {
-        encoding: "utf8",
-        timeout: 30000,
-        env: {
-          // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
-          ...process.env,
-          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+        ],
+        {
+          encoding: "utf8",
+          timeout: 30000,
+          env: childEnv(hookFlag),
         },
-      },
-    );
-    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
-    assert.ifError(child.error);
-  });
+      );
+      assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+      assert.ifError(child.error);
+    });
 
-  it("refreshes importers when the component is linted with a relative path", () => {
-    const child = spawnSync(
-      process.execPath,
-      [
-        "--import",
-        "tsx/esm",
-        "--input-type=module",
-        "-e",
-        `
+    it("refreshes importers when the component is linted with a relative path", () => {
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx/esm",
+          "--input-type=module",
+          "-e",
+          `
       import assert from "node:assert/strict";
       import fs from "node:fs";
       import os from "node:os";
@@ -3307,30 +3333,26 @@ describe("public parser API with the experimental hook", () => {
         fs.rmSync(root, { recursive: true, force: true });
       }
     `,
-      ],
-      {
-        encoding: "utf8",
-        timeout: 30000,
-        env: {
-          // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
-          ...process.env,
-          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+        ],
+        {
+          encoding: "utf8",
+          timeout: 30000,
+          env: childEnv(hookFlag),
         },
-      },
-    );
-    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
-    assert.ifError(child.error);
-  });
+      );
+      assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+      assert.ifError(child.error);
+    });
 
-  it("does not retry a refresh that found no program for the same code", () => {
-    const child = spawnSync(
-      process.execPath,
-      [
-        "--import",
-        "tsx/esm",
-        "--input-type=module",
-        "-e",
-        `
+    it("does not retry a refresh that found no program for the same code", () => {
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx/esm",
+          "--input-type=module",
+          "-e",
+          `
       import assert from "node:assert/strict";
       import fs from "node:fs";
       import os from "node:os";
@@ -3376,30 +3398,26 @@ describe("public parser API with the experimental hook", () => {
         fs.rmSync(dir, { recursive: true, force: true });
       }
     `,
-      ],
-      {
-        encoding: "utf8",
-        timeout: 30000,
-        env: {
-          // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
-          ...process.env,
-          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+        ],
+        {
+          encoding: "utf8",
+          timeout: 30000,
+          env: childEnv(hookFlag),
         },
-      },
-    );
-    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
-    assert.ifError(child.error);
-  });
+      );
+      assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+      assert.ifError(child.error);
+    });
 
-  it("does not refresh a companion whose code TypeScript already has", () => {
-    const child = spawnSync(
-      process.execPath,
-      [
-        "--import",
-        "tsx/esm",
-        "--input-type=module",
-        "-e",
-        `
+    it("does not refresh a companion whose code TypeScript already has", () => {
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx/esm",
+          "--input-type=module",
+          "-e",
+          `
       import assert from "node:assert/strict";
       import fs from "node:fs";
       import os from "node:os";
@@ -3444,45 +3462,41 @@ describe("public parser API with the experimental hook", () => {
         fs.rmSync(dir, { recursive: true, force: true });
       }
     `,
-      ],
-      {
-        encoding: "utf8",
-        timeout: 30000,
-        env: {
-          // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
-          ...process.env,
-          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+        ],
+        {
+          encoding: "utf8",
+          timeout: 30000,
+          env: childEnv(hookFlag),
         },
-      },
-    );
-    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
-    assert.ifError(child.error);
-  });
+      );
+      assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+      assert.ifError(child.error);
+    });
 
-  // typescript-eslint-parser-for-extra-files translates `.svelte` imports with
-  // svelte2tsx, which also gives event and slot types. The companion must not
-  // take their place, even after typescript-eslint read it and the component
-  // changed since.
-  const extraFilesCases = [
-    { name: "after typescript-eslint read the companion", mixed: true },
-    { name: "when only that parser is used", mixed: false },
-    // As under `--frozen-intrinsics`.
-    {
-      name: "with read-only stack trace settings",
-      mixed: true,
-      frozen: true,
-    },
-  ];
-  for (const { name, mixed, frozen } of extraFilesCases) {
-    it(`leaves \`.svelte\` imports to typescript-eslint-parser-for-extra-files ${name}`, () => {
-      const child = spawnSync(
-        process.execPath,
-        [
-          "--import",
-          "tsx/esm",
-          "--input-type=module",
-          "-e",
-          `
+    // typescript-eslint-parser-for-extra-files translates `.svelte` imports with
+    // svelte2tsx, which also gives event and slot types. The companion must not
+    // take their place, even after typescript-eslint read it and the component
+    // changed since.
+    const extraFilesCases = [
+      { name: "after typescript-eslint read the companion", mixed: true },
+      { name: "when only that parser is used", mixed: false },
+      // As under `--frozen-intrinsics`.
+      {
+        name: "with read-only stack trace settings",
+        mixed: true,
+        frozen: true,
+      },
+    ];
+    for (const { name, mixed, frozen } of extraFilesCases) {
+      it(`leaves \`.svelte\` imports to typescript-eslint-parser-for-extra-files ${name}`, () => {
+        const child = spawnSync(
+          process.execPath,
+          [
+            "--import",
+            "tsx/esm",
+            "--input-type=module",
+            "-e",
+            `
       import assert from "node:assert/strict";
       import fs from "node:fs";
       import os from "node:os";
@@ -3532,25 +3546,22 @@ describe("public parser API with the experimental hook", () => {
         fs.rmSync(dir, { recursive: true, force: true });
       }
     `,
-        ],
-        {
-          encoding: "utf8",
-          timeout: 30000,
-          env: {
-            // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
-            ...process.env,
-            SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+          ],
+          {
+            encoding: "utf8",
+            timeout: 30000,
+            env: childEnv(hookFlag),
           },
-        },
-      );
-      assert.strictEqual(child.status, 0, child.stdout + child.stderr);
-      assert.ifError(child.error);
-      // TypeScript did read the components through the hook, which left them
-      // to that parser. The exit-time check must not say it never did.
-      assert.doesNotMatch(child.stderr, /WARNING/u);
-    });
-  }
-});
+        );
+        assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+        assert.ifError(child.error);
+        // TypeScript did read the components through the hook, which left them
+        // to that parser. The exit-time check must not say it never did.
+        assert.doesNotMatch(child.stderr, /WARNING/u);
+      });
+    }
+  });
+}
 
 describe("typescript-eslint-parser-for-extra-files with the hook", () => {
   /** Runs `body` with the hook in a subprocess, in a folder that has a `tsconfig.json`. */
@@ -3864,7 +3875,12 @@ describe("loadModuleCopies", () => {
           ]));
         `,
         ],
-        { cwd: dir, encoding: "utf8", timeout: 30000 },
+        {
+          cwd: dir,
+          encoding: "utf8",
+          timeout: 30000,
+          env: childEnv(undefined),
+        },
       );
       assert.strictEqual(child.stdout.trim(), '[[],["found"],["found"]]');
     } finally {

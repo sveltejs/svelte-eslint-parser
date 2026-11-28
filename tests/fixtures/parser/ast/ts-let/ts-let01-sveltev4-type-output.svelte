@@ -1,5 +1,5 @@
 <script lang="ts">
-  import Component, { ListItem } from "./lib/Component.svelte"; // Component: typeof SvelteComponent, ListItem: any, ListItem: any
+  import Component, { ListItem } from "./lib/Component.svelte"; // Component: new (options: ComponentConstructorOptions<{ items?: ListItem[] | undefined; }>) => SvelteComponent<{ items?: ListItem[] | undefined; }, { [evt: string]: CustomEvent<any>; }, { ...; }>, ListItem: any, ListItem: any
 
   const items: ListItem[] = [ // items: ListItem[]
     {
@@ -18,12 +18,12 @@
 </script>
 
 <main>
-  <Component {items} let:item> <!-- Component: typeof SvelteComponent, items: ListItem[], items: ListItem[], item: any -->
+  <Component {items} let:item> <!-- Component: new (options: ComponentConstructorOptions<{ items?: ListItem[] | undefined; }>) => SvelteComponent<{ items?: ListItem[] | undefined; }, { [evt: string]: CustomEvent<any>; }, { ...; }>, items: ListItem[], items: ListItem[], item: any -->
     <div>
       {item.title} <!-- item.title: any -->
     </div>
   </Component>
-  <Component {items}> <!-- Component: typeof SvelteComponent, items: ListItem[], items: ListItem[] -->
+  <Component {items}> <!-- Component: new (options: ComponentConstructorOptions<{ items?: ListItem[] | undefined; }>) => SvelteComponent<{ items?: ListItem[] | undefined; }, { [evt: string]: CustomEvent<any>; }, { ...; }>, items: ListItem[], items: ListItem[] -->
     <div let:item> <!-- item: any -->
       {item.title} <!-- item.title: any -->
     </div>
