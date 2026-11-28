@@ -3352,6 +3352,98 @@ describe("public parser API with the experimental hook", () => {
     assert.strictEqual(child.status, 0, child.stdout + child.stderr);
     assert.ifError(child.error);
   });
+
+  // typescript-eslint-parser-for-extra-files translates `.svelte` imports with
+  // svelte2tsx, which also gives event and slot types. The companion must not
+  // take their place, even after typescript-eslint read it and the component
+  // changed since.
+  const extraFilesCases = [
+    { name: "after typescript-eslint read the companion", mixed: true },
+    { name: "when only that parser is used", mixed: false },
+    // As under `--frozen-intrinsics`.
+    {
+      name: "with a read-only `Error.stackTraceLimit`",
+      mixed: true,
+      frozen: true,
+    },
+  ];
+  for (const { name, mixed, frozen } of extraFilesCases) {
+    it(`leaves \`.svelte\` imports to typescript-eslint-parser-for-extra-files ${name}`, () => {
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx/esm",
+          "--input-type=module",
+          "-e",
+          `
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import os from "node:os";
+      import path from "node:path";
+      import * as tsParser from "@typescript-eslint/parser";
+      import * as extraFilesParser from "typescript-eslint-parser-for-extra-files";
+      import * as parser from ${JSON.stringify(new URL("../../src/index.ts", import.meta.url).href)};
+      if (${JSON.stringify(Boolean(frozen))}) Object.defineProperty(Error, "stackTraceLimit", { value: Error.stackTraceLimit, writable: false });
+      // Every file the parser is asked to parse. The companion has nothing to
+      // refresh in its programs.
+      const parsed = [];
+      const spy = { ...extraFilesParser, parseForESLint(code, options) {
+        parsed.push(path.basename(options?.filePath ?? ""));
+        return extraFilesParser.parseForESLint(code, options);
+      } };
+      const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "companion-extra-files-")));
+      try {
+        // svelte2tsx output references \`svelte2tsx/svelte-shims\`, resolved from here.
+        fs.symlinkSync(${JSON.stringify(path.resolve("node_modules"))}, path.join(dir, "node_modules"), "dir");
+        const component = (detail) => "<script lang=\\"ts\\">import { createEventDispatcher } from 'svelte'; const emit = createEventDispatcher<{ foo: " + detail + " }>(); emit('foo', null!);</script>";
+        fs.writeFileSync(path.join(dir, "Foo.svelte"), component("number"));
+        const bar = '<script lang="ts">import Foo from "./Foo.svelte";</script><Foo on:foo={(e) => e.detail} />';
+        fs.writeFileSync(path.join(dir, "Bar.svelte"), bar);
+        const consumer = 'import Foo from "./Foo.svelte"; export { Foo };';
+        fs.writeFileSync(path.join(dir, "a.ts"), consumer);
+        fs.writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: {
+          strict: true, module: "ESNext", moduleResolution: "Bundler",
+          paths: { svelte: [${JSON.stringify(svelteTypesPath)}] },
+        }, include: ["./*"] }));
+        const options = { project: path.join(dir, "tsconfig.json"), extraFileExtensions: [".svelte"], disallowAutomaticSingleRunInference: true };
+        // typescript-eslint reads the companion, as when it lints the .ts files.
+        if (${JSON.stringify(mixed)}) tsParser.parseForESLint(consumer, { ...options, filePath: path.join(dir, "a.ts") });
+        // An unsaved edit, so the companion typescript-eslint holds is stale.
+        parser.parseForESLint(component("string"), { ...options, filePath: path.join(dir, "Foo.svelte"), parser: spy });
+        const result = parser.parseForESLint(bar, { ...options, filePath: path.join(dir, "Bar.svelte"), parser: spy });
+        const program = result.services.program;
+        assert.deepEqual(program.getSourceFiles().map((f) => path.basename(f.fileName)).filter((f) => f === "Foo.svelte.ts"), []);
+        assert.deepEqual(parsed.filter((f) => f.endsWith(".svelte.ts")), []);
+        const script = result.ast.body.find((node) => node.type === "SvelteScriptElement");
+        const local = script.body[0].specifiers[0].local;
+        const checker = program.getTypeChecker();
+        // The import resolves to svelte2tsx's translation, whose shape differs
+        // between Svelte versions.
+        const symbol = checker.getAliasedSymbol(checker.getSymbolAtLocation(result.services.esTreeNodeToTSNodeMap.get(local)));
+        assert.equal(path.basename(symbol.declarations[0].getSourceFile().fileName), "Foo.svelte.tsx");
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    `,
+        ],
+        {
+          encoding: "utf8",
+          timeout: 30000,
+          env: {
+            // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
+            ...process.env,
+            SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+          },
+        },
+      );
+      assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+      assert.ifError(child.error);
+      // TypeScript did read the components through the hook, which left them
+      // to that parser. The exit-time check must not say it never did.
+      assert.doesNotMatch(child.stderr, /WARNING/u);
+    });
+  }
 });
 
 describe("virtual companion lifecycle", () => {
