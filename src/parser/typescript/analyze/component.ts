@@ -128,10 +128,14 @@ export function appendComponentDefaultExport(
   }
 
   // Stay permissive without `$$Events`/`$$Slots` so `on:` and slots don't get
-  // spurious errors.
+  // spurious errors. Events are `CustomEvent<any>`, as svelte2tsx gives a
+  // legacy component without `$$Events`. Without the hook, `ComponentEvents` of
+  // an imported component is `any`, and `buildEventHandlerType()` in
+  // `converts/attr.ts` falls back to the same type. `globalThis.` so a local
+  // `CustomEvent` type in the component does not take its place.
   const eventsType = hasNamedTypeDeclaration(instanceStatements, "$$Events")
     ? "$$Events"
-    : "{ [key: string]: any }";
+    : "{ [evt: string]: globalThis.CustomEvent<any> }";
   const slotsType = hasNamedTypeDeclaration(instanceStatements, "$$Slots")
     ? "$$Slots"
     : "{ [key: string]: any }";
