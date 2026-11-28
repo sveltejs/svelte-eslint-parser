@@ -1,8 +1,8 @@
 <script lang="ts">
-    import Component from './ts-event03-input.svelte'; // Component: LegacyComponentType
+    import Component from './ts-event03-input.svelte'; // Component: Component<{ [key: string]: any; }, {}, string>
 </script>
 
-<Component on:foo="{e=>{ // Component: LegacyComponentType, e: CustomEvent<any>
+<Component on:foo="{e=>{ // Component: Component<{ [key: string]: any; }, {}, string>, e: CustomEvent<any>
     // e.detail is number
     //   `@typescript-eslint/parser` doesn't get the correct types.
     //   Using `typescript-eslint-parser-for-extra-files` will give we the correct types.
