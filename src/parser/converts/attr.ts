@@ -387,9 +387,14 @@ function convertAttachTag(
     ...ctx.getConvertLocation(node),
   };
 
-  ctx.scriptLet.addExpression(node.expression, attachTag, null, (es) => {
-    attachTag.expression = es;
-  });
+  ctx.scriptLet.addExpression(
+    node.expression,
+    attachTag,
+    buildAttachmentType(parent.parent, ctx),
+    (es) => {
+      attachTag.expression = es;
+    },
+  );
 
   const atAttachStart = ctx.code.indexOf("@attach", attachTag.range[0]);
   ctx.addToken("MustacheKeyword", {
@@ -398,6 +403,35 @@ function convertAttachTag(
   });
 
   return attachTag;
+}
+
+/**
+ * Type of an `{@attach}` expression: an attachment of the element, as
+ * `svelte/elements` declares it, or the attachment prop of a component, which
+ * receives it under a symbol key.
+ */
+function buildAttachmentType(
+  element: SvelteElement | SvelteScriptElement | SvelteStyleElement,
+  ctx: Context,
+): string | null {
+  if (
+    !ctx.isTypeScript() ||
+    !svelteVersion.gte(5) ||
+    element.type !== "SvelteElement"
+  ) {
+    return null;
+  }
+  if (element.kind === "component") {
+    const componentPropsType = getComponentPropsType(element, ctx);
+    return `(${componentPropsType} extends infer MEMBER?(MEMBER extends unknown?symbol extends keyof MEMBER?MEMBER[symbol]:never:never) extends infer ATTACHMENT?[ATTACHMENT] extends [never]?any:ATTACHMENT:never:never)`;
+  }
+  const name = ctx.elements.get(element)!.name;
+  const elementType =
+    element.kind === "html" || isTypedSpecialElement(element, ctx)
+      ? `import('svelte/elements').SvelteHTMLElements['${name}']`
+      : // `svelte:element` renders a tag known only at runtime.
+        "import('svelte/elements').HTMLAttributes<Element>";
+  return `(${elementType} extends infer ATTRS?symbol extends keyof ATTRS?ATTRS[symbol]:import('svelte/attachments').Attachment<Element>:never)`;
 }
 
 /** Convert for Binding Directive */

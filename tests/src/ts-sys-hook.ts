@@ -4296,6 +4296,82 @@ import type { HTMLAttributes } from "svelte/elements";`;
   }
 });
 
+describeSvelte5("`{@attach}` expressions typed from `svelte/elements`", () => {
+  const compilerOptions: ts.CompilerOptions = {
+    paths: {
+      svelte: [svelteTypesPath],
+      "svelte/elements": [
+        path.join(
+          path.dirname(require2.resolve("svelte/package.json")),
+          "elements.d.ts",
+        ),
+      ],
+    },
+  };
+  const component = `<script lang="ts">
+  let { value }: { value: string } = $props();
+</script>
+<p>{value}</p>`;
+  const forwardingComponent = `<script lang="ts">
+  import type { HTMLAttributes } from "svelte/elements";
+  let { ...rest }: HTMLAttributes<HTMLDivElement> = $props();
+</script>
+<div {...rest}></div>`;
+  for (const { name, componentSource, template, errors } of [
+    {
+      name: "types an attachment on an HTML element",
+      template: `<div {@attach (element) => { void element.offsetWidth.toFixed(); }}></div>`,
+      errors: [],
+    },
+    {
+      name: "rejects misuse of an HTML element attachment parameter",
+      template: `<input {@attach (element) => { void element.value.toFixed(); }} />`,
+      errors: [2551],
+    },
+    {
+      name: "types an attachment on `svelte:window`",
+      template: `<svelte:window {@attach (target) => { void target.scrollY.toFixed(); }} />`,
+      errors: [],
+    },
+    {
+      name: "types an attachment on `svelte:element`",
+      template: `<svelte:element this="div" {@attach (element) => { void element.tagName.trim(); }} />`,
+      errors: [],
+    },
+    {
+      name: "types an attachment on a component from its attachment prop",
+      componentSource: forwardingComponent,
+      template: `<Foo {@attach (element) => { void element.offsetWidth.toFixed(); }} />`,
+      errors: [],
+    },
+    {
+      name: "leaves the attachment parameter implicitly `any` on a component without an attachment prop",
+      template: `<Foo value="" {@attach (element) => { void element.anything(); }} />`,
+      errors: [7006],
+    },
+  ] as {
+    name: string;
+    componentSource?: string;
+    template: string;
+    errors: number[];
+  }[]) {
+    it(name, () => {
+      const diagnostics = realResolutionDiagnostics(
+        componentSource ?? component,
+        "",
+        { template, compilerOptions },
+      );
+      assert.deepStrictEqual(
+        diagnostics.map((d) => d.code),
+        errors,
+        diagnostics
+          .map((d) => ts.flattenDiagnosticMessageText(d.messageText, " "))
+          .join("\n"),
+      );
+    });
+  }
+});
+
 describeSvelte5(
   "discriminated union props selected by static attributes",
   () => {
