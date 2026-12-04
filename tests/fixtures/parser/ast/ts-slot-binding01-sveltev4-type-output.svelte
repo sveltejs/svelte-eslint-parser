@@ -1,7 +1,7 @@
 <script lang="ts">
-  import Component from "./ts-slot-binding01-sveltev4-input-child.svelte"; // Component: typeof SvelteComponent
+  import Component from "./ts-slot-binding01-sveltev4-input-child.svelte"; // Component: new (options: ComponentConstructorOptions<{ [key: string]: any; }>) => SvelteComponent<{ [key: string]: any; }, { [evt: string]: CustomEvent<any>; }, { [key: string]: any; }>
 </script>
 
-<Component> <!-- Component: typeof SvelteComponent -->
+<Component> <!-- Component: new (options: ComponentConstructorOptions<{ [key: string]: any; }>) => SvelteComponent<{ [key: string]: any; }, { [evt: string]: CustomEvent<any>; }, { [key: string]: any; }> -->
   <div let:foo={bar}>{bar.prop}</div> <!-- bar: any, bar.prop: any -->
 </Component>

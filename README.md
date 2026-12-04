@@ -280,21 +280,31 @@ export default [
 
 ---
 
-## Experimental
+## Type-aware lint of `.svelte` files
 
-### `ts.sys.readFile` hook for type-aware Svelte lint
+### `ts.sys.readFile` hook
 
-> ⚠️ **Experimental.** Opt-in only; behavior may change or be removed.
+The parser hooks TypeScript's `ts.sys.readFile` so that TypeScript reads a `.svelte` file as the same virtual TypeScript that the parser lints. The hook is on by default and prints nothing. It speeds up type-aware lint (`project` or `projectService`) of `.svelte` files when `parserOptions.extraFileExtensions` includes `.svelte`. It also changes a type-aware lint of `.ts` files that import `.svelte` files, even when the `.svelte` files are not linted with types: those imports get the component's types, as described below. Only TypeScript programs read files through the hook, so without one it changes nothing.
 
-Speeds up type-aware lint of `.svelte` files. Your ESLint config must
-already list `.svelte` via `parserOptions.extraFileExtensions`.
+When `typescript` is installed, the parser loads it at import, even for a lint without types. This adds about 60 to 80 ms and 50 MB of memory to each ESLint process or `--concurrency` worker. Set the variable below to `0` to avoid it.
+
+The `SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK` environment variable controls it:
+
+- Not set: on.
+- `0`: off. The parser does not load or patch TypeScript, as in v1.
+- `1`: on, and prints warnings when the hook cannot help, for example when `extraFileExtensions` does not include `.svelte`, when neither `project` nor `projectService` is set, or when a real `Foo.svelte.ts` hides `Foo.svelte`. With `--concurrency`, each worker that lints files prints its own warnings.
+- Any other value: on, with one warning about the value.
 
 ```sh
-SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK=1 \
-  eslint --no-cache --concurrency auto .
+# Turn the hook off
+SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK=0 eslint .
 ```
 
-When enabled, the hook also resolves `.svelte` import specifiers to the
+The variable is kept for v2 and will be removed in v3, when the hook can no longer be turned off.
+
+When the parser is imported, the hook patches every TypeScript copy that the linter, the current folder, this package or typescript-eslint loads, so typescript-eslint never creates a program without it. A copy loaded later is patched when the first `.svelte` file is parsed. Several copies of this package in one process share one hook.
+
+The hook also resolves `.svelte` import specifiers to the
 imported component's virtual module, so type-aware rules see a component's
 real prop, event, and slot types across files. `import Foo from "./Foo.svelte"`
 is resolved through a virtual `Foo.svelte.ts` companion that the hook serves

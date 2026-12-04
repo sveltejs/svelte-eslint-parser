@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import { createRequire } from "module";
 import { fileURLToPath } from "url";
+import { isMainThread } from "worker_threads";
 import type { NormalizedParserOptions } from "./parser/parser-options.js";
 import { normalizeParserOptions } from "./parser/parser-options.js";
 import { getParserForLang } from "./parser/resolve-parser.js";
@@ -9,15 +10,26 @@ import { svelteToVirtualTypeScript } from "./parser/svelte-to-virtual-ts.js";
 import { loadModuleCopies, loadNewestModule } from "./utils/cjs-module.js";
 
 /**
- * Experimental hook that intercepts `ts.sys.readFile` and returns virtual
- * TypeScript for `.svelte` paths. ESLint's own reads go through `fs` and
- * are unaffected. Activate with `SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK=1`.
+ * Hook that intercepts `ts.sys.readFile` and returns virtual TypeScript for
+ * `.svelte` paths. ESLint's own reads go through `fs` and are unaffected.
  *
- * Several preconditions must hold for the hook to actually speed anything up
- * (extraFileExtensions includes '.svelte', type-aware lint is on, the TS
- * instance is reachable through CJS require.cache). When the hook is opted
- * in but a precondition fails, a warning is emitted so users can diagnose
- * why no speed-up materialised.
+ * `SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK` selects the mode:
+ * - unset or empty: on and silent.
+ * - any other value but `0` and `1`: on, with one warning about the value
+ *   from the main thread.
+ * - `1`: on, with warnings when a precondition fails (extraFileExtensions
+ *   includes '.svelte', type-aware lint is on, the TS instance is reachable
+ *   through CJS require.cache), so users can see why the hook does nothing.
+ *   Each thread that parses files checks its own, so ESLint's `--concurrency`
+ *   workers each print their own.
+ * - `0`: off. Nothing is loaded or patched.
+ *
+ * The hook installs at import, before ESLint lints any file. A program that
+ * typescript-eslint creates before the hook is installed never sees it: the
+ * project service copies `ts.sys`, and watch programs do not re-resolve
+ * `.svelte` imports. So the install cannot wait for a parse to prove that the
+ * setup is type-aware. Without a TypeScript program in the process the patch
+ * changes nothing, as only TypeScript calls `ts.sys`.
  */
 
 const ENV_FLAG = "SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK";
@@ -135,8 +147,16 @@ const {
   patchedProjectServicePrototypes,
   projectServices,
 } = state;
+// `SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK=1`. Warnings are only printed
+// then, so the default mode is silent.
+let verbose = false;
 
 function warn(msg: string): void {
+  if (!verbose) return;
+  writeWarning(msg);
+}
+
+function writeWarning(msg: string): void {
   process.stderr.write(`[svelte-eslint-parser:ts-sys-hook] WARNING: ${msg}\n`);
 }
 
@@ -152,7 +172,7 @@ export function rememberParserOptions(options: NormalizedParserOptions): void {
     }
   }
 
-  if (state.installed && !state.parserOptionsInspected) {
+  if (state.installed && verbose && !state.parserOptionsInspected) {
     state.parserOptionsInspected = true;
     inspectParserOptions(options);
   }
@@ -734,12 +754,29 @@ function patchAllLoadedTypeScripts(): void {
   }
 }
 
-/** Idempotent. No-op unless `SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK=1`. */
+/** Idempotent. No-op when `SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK=0`. */
 export function installTsSysHook(): void {
   if (installedHere) return;
-  // eslint-disable-next-line no-process-env -- intentional opt-in gate
-  if (process.env[ENV_FLAG] !== "1") return;
+  // eslint-disable-next-line no-process-env -- intentional opt-out gate
+  const value = process.env[ENV_FLAG];
+  if (value === "0") return;
   installedHere = true;
+  verbose = value === "1";
+  if (
+    value !== undefined &&
+    value !== "" &&
+    value !== "1" &&
+    !state.installed &&
+    isMainThread
+  ) {
+    // Only someone who set the variable sees this, and a typo such as `false`
+    // should not silently keep the hook on. Once per process: ESLint's
+    // `--concurrency` workers load the parser too.
+    writeWarning(
+      `ignoring ${ENV_FLAG}=${JSON.stringify(value)}. Use 0 to turn the ` +
+        "hook off or 1 to show its warnings. The hook stays on.",
+    );
+  }
 
   // This copy can reach a TypeScript that another copy does not.
   ensureTypeScriptLoaded();
@@ -749,6 +786,8 @@ export function installTsSysHook(): void {
   state.installed = true;
   // Arm a one-shot rescan; see `rememberParserOptions`.
   state.needsParseTimeRescan = true;
+
+  if (!verbose) return;
 
   // End-of-run check: if .svelte files were linted but the patched readFile
   // was never hit for any of them, the hook silently did nothing.
@@ -770,12 +809,6 @@ export function installTsSysHook(): void {
       );
     }
   });
-
-  // Visible on every lint run so users know they opted into an experiment.
-  process.stderr.write(
-    `[svelte-eslint-parser] ${ENV_FLAG}=1 enables an experimental ts.sys.readFile hook. ` +
-      `Behavior and API may change or be removed in any release.\n`,
-  );
 }
 
 /** Test seam. The `ts.sys` patches themselves are intentionally permanent. */
@@ -788,6 +821,13 @@ export function _resetTranslationCacheForTesting(): void {
   state.needsParseTimeRescan = false;
   // Re-arm the once-per-process warning so tests don't depend on suite order.
   state.companionConflictWarned = false;
+}
+
+/** Test seam: print warnings as with `SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK=1`. Returns the previous value. */
+export function _setVerboseForTesting(value: boolean): boolean {
+  const previous = verbose;
+  verbose = value;
+  return previous;
 }
 
 /** Test seam: patch a caller-supplied `sys` instead of the require.cache ones. */
