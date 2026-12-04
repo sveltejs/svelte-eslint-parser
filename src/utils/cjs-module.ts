@@ -44,6 +44,54 @@ export function loadNewestModule<T>(module: string): T {
 }
 
 /**
+ * Load every copy of `module` that the linter, the cwd and this package
+ * reach, directly or through one of `users`. A user can be a package that
+ * depends on another user, e.g. `typescript-eslint` on `@typescript-eslint/parser`.
+ * Each copy is loaded once. A copy that fails to load is left out.
+ */
+export function loadModuleCopies<T>(module: string, users: string[]): T[] {
+  const requires: NodeJS.Require[] = [];
+  const seenRequires = new Set<string>();
+
+  function addRequire(key: string, create: () => NodeJS.Require | null) {
+    if (seenRequires.has(key)) return;
+    seenRequires.add(key);
+    const require = create();
+    if (require) requires.push(require);
+  }
+
+  addRequire("linter", getRequireFromLinter);
+  addRequire("cwd", getRequireFromCwd);
+  addRequire(import.meta.url, () => createRequire(import.meta.url));
+  // `requires` grows while it is walked, so users of users are reached too.
+  for (let index = 0; index < requires.length; index++) {
+    for (const user of users) {
+      let pkgPath: string;
+      try {
+        pkgPath = requires[index].resolve(`${user}/package.json`);
+      } catch {
+        continue;
+      }
+      addRequire(pkgPath, () => createRequire(pkgPath));
+    }
+  }
+
+  const copies: T[] = [];
+  const seenCopies = new Set<string>();
+  for (const require of requires) {
+    try {
+      const resolved = require.resolve(module);
+      if (seenCopies.has(resolved)) continue;
+      seenCopies.add(resolved);
+      copies.push(require(resolved));
+    } catch {
+      // Not reachable from here, or fails to load.
+    }
+  }
+  return copies;
+}
+
+/**
  * Get NodeJS.Require from Linter
  */
 function getRequireFromLinter(): NodeJS.Require | null {
