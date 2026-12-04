@@ -146,6 +146,7 @@ const cases: Record<string, Case[]> = {
     {
       code: script("let inspect = $inspect(1).with(() => {});"),
       runes: true,
+      compileError: "inspect_invalid_placement",
     },
     {
       code: script("let props = $props(); let id = $props.id();"),
