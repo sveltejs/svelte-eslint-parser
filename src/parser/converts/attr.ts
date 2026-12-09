@@ -748,7 +748,7 @@ function convertTransitionDirective(
     processExpression: buildProcessExpressionForExpression(
       directive,
       ctx,
-      null,
+      getDirectiveParameterTyping(node.name, 1),
     ),
     processName: (name) =>
       ctx.scriptLet.addExpression(
@@ -779,7 +779,7 @@ function convertAnimationDirective(
     processExpression: buildProcessExpressionForExpression(
       directive,
       ctx,
-      null,
+      getDirectiveParameterTyping(node.name, 2),
     ),
     processName: (name) =>
       ctx.scriptLet.addExpression(
@@ -847,7 +847,7 @@ function convertActionDirective(
     processExpression: buildProcessExpressionForExpression(
       directive,
       ctx,
-      getActionParameterTyping(node.name),
+      getDirectiveParameterTyping(node.name, 1),
     ),
     processName: (name) =>
       ctx.scriptLet.addExpression(
@@ -861,15 +861,20 @@ function convertActionDirective(
 }
 
 /**
- * Get the type of the parameter of `use:`.
+ * Get the type of the parameter of `use:`, `transition:`, `in:`, `out:` and `animate:` from the
+ * function the directive calls. Svelte passes it as the second argument, or as the third for
+ * `animate:`, after the element and its `{ from, to }` rectangles. svelte2tsx types it the same way.
  * A type query cannot contain `?.`, so `use:a?.b` uses `typeof a.b`. TypeScript still resolves
  * the type when `a` may be `undefined`. `?.[` has no such form, so it gets no type.
  */
-function getActionParameterTyping(name: string): string | null {
+function getDirectiveParameterTyping(
+  name: string,
+  parameterIndex: 1 | 2,
+): string | null {
   if (name.includes("?.[")) {
     return null;
   }
-  return `Parameters<typeof ${name.replace(/\?\./gu, ".")}>[1]`;
+  return `Parameters<typeof ${name.replace(/\?\./gu, ".")}>[${parameterIndex}]`;
 }
 
 /** Convert for Let Directive */
