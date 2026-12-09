@@ -291,9 +291,11 @@ function buildAttributeType(
   if (
     svelteVersion.gte(5) &&
     attrName.startsWith("on") &&
-    (element.type !== "SvelteElement" || element.kind === "html")
+    (element.type !== "SvelteElement" ||
+      element.kind === "html" ||
+      isTypedSpecialElement(element, ctx))
   ) {
-    return buildEventHandlerType(element, attrName.slice(2), ctx);
+    return buildEventHandlerType(element, attrName.slice(2), ctx, attrName);
   }
   if (element.type !== "SvelteElement" || element.kind !== "component") {
     return null;
@@ -329,6 +331,22 @@ function buildAttributeType(
   }) {
     return `${types.check} extends ${types.extends}?(${types.true}):(${types.false})`;
   }
+}
+
+/** Special elements whose attributes `svelte/elements` declares. */
+const TYPED_SPECIAL_ELEMENTS = new Set([
+  "svelte:window",
+  "svelte:document",
+  "svelte:body",
+  "svelte:boundary",
+]);
+
+/** Whether `svelte/elements` declares the attributes of this special element. */
+function isTypedSpecialElement(element: SvelteElement, ctx: Context): boolean {
+  return (
+    element.kind === "special" &&
+    TYPED_SPECIAL_ELEMENTS.has(ctx.elements.get(element)!.name)
+  );
 }
 
 /** Convert for Spread */
@@ -577,6 +595,8 @@ function buildEventHandlerType(
   element: SvelteElement | SvelteScriptElement | SvelteStyleElement,
   eventName: string,
   ctx: Context,
+  /** The Svelte 5 attribute, such as `onclick`, when the handler is one. */
+  attributeName?: string,
 ) {
   const nativeEventHandlerType = `(e:${conditional({
     check: `'${eventName}'`,
@@ -617,29 +637,40 @@ function buildEventHandlerType(
       }),
     })})=>void`;
   }
-  if (element.kind === "special") {
+  if (element.kind === "special" && !isTypedSpecialElement(element, ctx)) {
     if (elementName === "svelte:component") return `(e:CustomEvent<any>)=>void`;
     return nativeEventHandlerType;
   }
   const attrName = `on:${eventName}`;
   const svelteHTMLElementsType = "import('svelte/elements').SvelteHTMLElements";
+  const legacyHandlerType = conditional({
+    check: `'${attrName}'`,
+    extends: "infer ATTR",
+    true: conditional({
+      check: `ATTR`,
+      extends: `keyof ${svelteHTMLElementsType}[EL]`,
+      true: `${svelteHTMLElementsType}[EL][ATTR]`,
+      false: nativeEventHandlerType,
+    }),
+    false: `never`,
+  });
   return conditional({
     check: `'${elementName}'`,
     extends: "infer EL",
     true: conditional({
       check: `EL`,
       extends: `keyof ${svelteHTMLElementsType}`,
-      true: conditional({
-        check: `'${attrName}'`,
-        extends: "infer ATTR",
-        true: conditional({
-          check: `ATTR`,
-          extends: `keyof ${svelteHTMLElementsType}[EL]`,
-          true: `${svelteHTMLElementsType}[EL][ATTR]`,
-          false: nativeEventHandlerType,
-        }),
-        false: `never`,
-      }),
+      // A Svelte 5 attribute such as `onkeydown`, `onclickcapture` or a custom
+      // element's `onmy-event` is declared under its own name.
+      true:
+        attributeName == null
+          ? legacyHandlerType
+          : conditional({
+              check: `'${attributeName}'`,
+              extends: `keyof ${svelteHTMLElementsType}[EL]`,
+              true: `${svelteHTMLElementsType}[EL]['${attributeName}']`,
+              false: legacyHandlerType,
+            }),
       false: nativeEventHandlerType,
     }),
     false: `never`,
