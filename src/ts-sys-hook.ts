@@ -6,7 +6,7 @@ import type { NormalizedParserOptions } from "./parser/parser-options.js";
 import { normalizeParserOptions } from "./parser/parser-options.js";
 import { getParserForLang } from "./parser/resolve-parser.js";
 import { svelteToVirtualTypeScript } from "./parser/svelte-to-virtual-ts.js";
-import { loadNewestModule } from "./utils/cjs-module.js";
+import { loadModuleCopies, loadNewestModule } from "./utils/cjs-module.js";
 
 /**
  * Experimental hook that intercepts `ts.sys.readFile` and returns virtual
@@ -655,19 +655,25 @@ function patchProjectService(proto: ProjectServiceLike | undefined): void {
   };
 }
 
+// Packages that load the TypeScript that typescript-eslint runs on.
+const TYPESCRIPT_USERS = [
+  "typescript-eslint",
+  "@typescript-eslint/parser",
+  "@typescript-eslint/typescript-estree",
+];
+
 /**
- * Force-load the project's TypeScript so it lands in `require.cache`. The
- * patch then happens through `patchAllLoadedTypeScripts`; no need to capture
- * the returned module ourselves.
+ * Load every copy of TypeScript that typescript-eslint may use, so each lands
+ * in `require.cache` before the first file is parsed. The patch then happens
+ * through `patchAllLoadedTypeScripts`. The newest copy is not enough: the
+ * linter, the cwd and typescript-eslint can each reach a different one, and a
+ * copy patched only at the first `.svelte` parse misses the `.ts` files
+ * parsed before it.
  */
 function ensureTypeScriptLoaded(): void {
-  try {
-    loadNewestModule<TsLike>("typescript");
-  } catch (e) {
+  if (loadModuleCopies<TsLike>("typescript", TYPESCRIPT_USERS).length === 0) {
     warn(
-      `failed to load 'typescript' from the project: ${
-        e instanceof Error ? e.message : String(e)
-      }. The hook has nothing to patch.`,
+      "failed to load 'typescript' from the project. The hook has nothing to patch.",
     );
   }
 }
