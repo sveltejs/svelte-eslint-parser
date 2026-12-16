@@ -30,11 +30,6 @@ const cases: Record<string, string> = {
 	}
 	await load();
 </script>`,
-  "for await in the instance script": `<script>
-	for await (const x of []) {
-		console.log(x);
-	}
-</script>`,
   "top-level await in <script module>": `<script module>
 	const data = await Promise.resolve(1);
 </script>`,
@@ -134,6 +129,20 @@ describe("Runes mode from top-level await", () => {
       assert.strictEqual(result.services.svelteParseContext.runes, expected);
     });
   }
+
+  // svelte before 5.62 reports legacy mode here but outputs invalid js
+  it("turns on runes mode for a top-level for await", () => {
+    const code = `<script>
+	for await (const x of []) {
+		console.log(x);
+	}
+</script>`;
+    const result = parseForESLint(
+      code,
+      generateParserOptions({ filePath: "test.svelte", project: null }),
+    );
+    assert.strictEqual(result.services.svelteParseContext.runes, true);
+  });
 
   // The compiler throws `legacy_await_invalid` here, so only the parser is checked.
   it("keeps <svelte:options runes={false}> with a top-level await", () => {
