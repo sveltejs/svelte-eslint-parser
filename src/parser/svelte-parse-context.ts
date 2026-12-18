@@ -245,7 +245,11 @@ export function hasTopLevelAwait(ast: ESLintProgram): boolean {
       }
       if (functionTypes.has(node.type)) {
         functionDepth++;
-      } else if (node.type === "AwaitExpression" && functionDepth === 0) {
+      } else if (
+        functionDepth === 0 &&
+        (node.type === "AwaitExpression" ||
+          (node.type === "ForOfStatement" && node.await))
+      ) {
         found = true;
       }
     },
