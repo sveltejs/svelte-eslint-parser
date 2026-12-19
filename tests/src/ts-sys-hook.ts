@@ -517,8 +517,12 @@ describeSvelte5("synthetic component default export (runes, Svelte 5)", () => {
         code,
       ) &&
         code.includes(
-          `: import('svelte').Component<${props}> & { $$genericProps<T>(props: Partial<ReturnType<typeof $_genericPropsScope`,
-        ),
+          `: (<T>(this: void, internals: import('svelte').ComponentInternals, props: ReturnType<typeof $_genericPropsScope`,
+        ) &&
+        code.includes(
+          `>>) & { $$genericProps<T>(props: Partial<ReturnType<typeof $_genericPropsScope`,
+        ) &&
+        code.includes(`>> } & import('svelte').Component<${props}>;`),
       code,
     );
   });
@@ -4004,6 +4008,28 @@ const bad: import("svelte").ComponentProps<Foo> = { items: [1] };
 void generator;
 void bad;`,
       errors: [2322],
+    },
+    {
+      name: "names an instance with `typeof` and type arguments",
+      consumer: `type Row = { id: string; name: string };
+const props: import("svelte").ComponentProps<typeof Foo<Row>> = { items: [{ id: "a", name: "b" }] };
+let instance: ReturnType<typeof Foo<Row>> | undefined;
+instance?.clear();
+void props;`,
+      errors: [],
+    },
+    {
+      name: "types the props of an instance named with `typeof`",
+      consumer: `type Row = { id: string; name: string };
+const props: import("svelte").ComponentProps<typeof Foo<Row>> = { items: [{ id: "a" }] };
+void props;`,
+      errors: [2741],
+    },
+    {
+      name: "keeps `ComponentProps` of the bare `typeof` valid",
+      consumer: `const props: import("svelte").ComponentProps<typeof Foo> = { items: [{ id: "a" }] };
+void props;`,
+      errors: [],
     },
     {
       name: "keeps a default written in the attribute",

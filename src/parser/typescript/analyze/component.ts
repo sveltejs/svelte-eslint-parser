@@ -135,6 +135,10 @@ export function appendComponentDefaultExport(
   const slotsType = hasNamedTypeDeclaration(instanceStatements, "$$Slots")
     ? "$$Slots"
     : "{ [key: string]: any }";
+  const exportsType = getInstanceExportsType(
+    instanceStatements,
+    svelteParseContext,
+  );
 
   let genericPropsMethod: string | null = null;
   let genericInstance: { params: string; propsType: string } | null = null;
@@ -163,7 +167,10 @@ export function appendComponentDefaultExport(
         node.type === "FunctionDeclaration" && node.id?.name === scopeName,
     );
     const instantiated = `ReturnType<typeof ${scopeName}<${generics.names.join(", ")}>>`;
-    genericPropsMethod = `{ ${GENERIC_PROPS_INFERENCE_KEY}<${generics.text}>(props: Partial<${instantiated}>): ${instantiated} }`;
+    // The generic call signature lets `typeof Foo<Row>` name an instance, as
+    // svelte2tsx's component function does. It comes before the signature of
+    // `Component`, which stays the last one for `ComponentProps<typeof Foo>`.
+    genericPropsMethod = `(<${generics.text}>(this: void, internals: import('svelte').ComponentInternals, props: ${instantiated}) => ReturnType<import('svelte').Component<${instantiated}${exportsType == null ? "" : `, ${exportsType}`}>>) & { ${GENERIC_PROPS_INFERENCE_KEY}<${generics.text}>(props: Partial<${instantiated}>): ${instantiated} }`;
     // The type side is generic too, so `Foo<Row>` names a specific instance.
     // A parameter without a default defaults to its top-level placeholder
     // alias, so a bare `Foo` keeps using the constraints. The constraint text
@@ -192,7 +199,7 @@ export function appendComponentDefaultExport(
     propsType,
     eventsType,
     slotsType,
-    getInstanceExportsType(instanceStatements, svelteParseContext),
+    exportsType,
     genericPropsMethod,
     genericInstance?.propsType ?? propsType,
   );
@@ -261,7 +268,7 @@ function componentTypeText(
       valueType:
         genericPropsMethod == null
           ? componentType
-          : `${componentType} & ${genericPropsMethod}`,
+          : `${genericPropsMethod} & ${componentType}`,
       typeType: withExports(
         `import('svelte').SvelteComponent<${instancePropsType}, ${eventsType}, ${slotsType}>`,
       ),
