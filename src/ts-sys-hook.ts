@@ -4,6 +4,7 @@ import { createRequire } from "module";
 import { fileURLToPath } from "url";
 import type { NormalizedParserOptions } from "./parser/parser-options.js";
 import { normalizeParserOptions } from "./parser/parser-options.js";
+import { getParserForLang } from "./parser/resolve-parser.js";
 import { svelteToVirtualTypeScript } from "./parser/svelte-to-virtual-ts.js";
 import { loadNewestModule } from "./utils/cjs-module.js";
 
@@ -485,6 +486,75 @@ function translateOnDemand(filePath: string): string | null {
   return virtualCode;
 }
 
+// A parser that builds its own TypeScript programs for `.svelte` files. It
+// serves `X.svelte` as a virtual `X.svelte.tsx` translated by svelte2tsx, with
+// event and slot types the hook does not give. TypeScript probes `X.svelte.ts`
+// before `X.svelte.tsx`, so a companion would hide that translation.
+const OWN_TRANSLATION_PARSER = "typescript-eslint-parser-for-extra-files";
+// A stack frame in that package, as a path or a `file:` URL.
+const OWN_TRANSLATION_PARSER_FRAME =
+  /node_modules[/\\]typescript-eslint-parser-for-extra-files[/\\]/u;
+// This file, to leave its own frames out. A project folder can have any name.
+const SELF_URL = import.meta.url;
+const SELF_PATH = fileURLToPath(import.meta.url);
+
+/** Whether the script parser in `options` is `OWN_TRANSLATION_PARSER`. */
+export function usesOwnTranslationParser(
+  options: NormalizedParserOptions,
+): boolean {
+  const parser = getParserForLang("ts", options.parser) as unknown;
+  if (typeof parser === "string") {
+    return parser.includes(OWN_TRANSLATION_PARSER);
+  }
+  const named = parser as { name?: unknown; meta?: { name?: unknown } };
+  return (
+    named.name === OWN_TRANSLATION_PARSER ||
+    named.meta?.name === OWN_TRANSLATION_PARSER
+  );
+}
+
+/**
+ * Whether `ts.sys` is called by a program of `OWN_TRANSLATION_PARSER`.
+ *
+ * Its programs call the same `ts.sys` as typescript-eslint's: it passes
+ * `ts.sys` to `ts.createWatchCompilerHost`, and the host calls
+ * `system.fileExists(path)` with nothing that tells the hosts apart. Its
+ * compiler options and the virtual `X.svelte.tsx` are not visible here, and
+ * TypeScript probes `X.svelte.ts` before `X.svelte.tsx`. Its host wraps each
+ * `ts.sys` call two or three frames above this file's frames, so look there.
+ * Only called for `.svelte` and companion paths, at about 3 microseconds per
+ * call.
+ */
+function isCalledByOwnTranslationParser(): boolean {
+  return captureStack()
+    .split("\n")
+    .slice(1)
+    .some(
+      (frame) =>
+        !frame.includes(SELF_URL) &&
+        !frame.includes(SELF_PATH) &&
+        OWN_TRANSLATION_PARSER_FRAME.test(frame),
+    );
+}
+
+/** The current stack, with room for the callers above this file's frames. */
+function captureStack(): string {
+  const limit = Error.stackTraceLimit;
+  let changed = false;
+  try {
+    Error.stackTraceLimit = 12;
+    changed = true;
+  } catch {
+    // `--frozen-intrinsics` makes it read-only. The default limit of 10 still
+    // reaches that parser's frames.
+  }
+  try {
+    return new Error().stack ?? "";
+  } finally {
+    if (changed) Error.stackTraceLimit = limit;
+  }
+}
+
 function patchTsSys(sys: TsLike["sys"]): void {
   if (!sys || typeof sys.readFile !== "function") return;
   if (patchedSysObjects.has(sys)) return;
@@ -500,11 +570,17 @@ function patchTsSys(sys: TsLike["sys"]): void {
       // `X.svelte` is the component being linted; the `X.svelte.ts` companion is
       // what module resolution probes for an imported component.
       if (filePath.endsWith(".svelte")) {
+        // Also counted when left to `OWN_TRANSLATION_PARSER`: TypeScript does
+        // reach the hook, which is what the exit-time check asks.
         svelteReadFileCount++;
-        const virtual = translateOnDemand(filePath);
-        if (virtual !== null) return virtual;
+        if (!isCalledByOwnTranslationParser()) {
+          const virtual = translateOnDemand(filePath);
+          if (virtual !== null) return virtual;
+        }
       } else if (filePath.endsWith(SVELTE_COMPANION_SUFFIX)) {
-        const virtual = translateCompanion(filePath);
+        const virtual = isCalledByOwnTranslationParser()
+          ? null
+          : translateCompanion(filePath);
         if (virtual !== null) {
           svelteReadFileCount++;
           const key = fileKey(filePath.slice(0, -".ts".length));
@@ -533,6 +609,7 @@ function patchTsSys(sys: TsLike["sys"]): void {
       if (
         typeof filePath === "string" &&
         filePath.endsWith(SVELTE_COMPANION_SUFFIX) &&
+        !isCalledByOwnTranslationParser() &&
         translateCompanion(filePath) !== null
       ) {
         return true;

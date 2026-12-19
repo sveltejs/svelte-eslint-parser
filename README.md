@@ -309,6 +309,8 @@ or later), which reports a `Foo.svelte` and `Foo.svelte.ts` pair. A real
 library, also takes precedence, so a library component keeps the types its
 package declares.
 
+With `typescript-eslint-parser-for-extra-files` as the script parser, the hook leaves `.svelte` imports to that parser, which translates them with svelte2tsx.
+
 Component typing currently requires a TypeScript `<script>` and supports
 Svelte 3, 4, and 5. Props come from `$props()` annotations or destructuring
 in runes mode, and from `$$Props` or exported `let` bindings in legacy mode.

@@ -20,6 +20,7 @@ import {
   primeTranslationCache,
   rememberServedCompanion,
   reloadCompanionInProjectServices,
+  usesOwnTranslationParser,
 } from "../../ts-sys-hook.js";
 import { getJavaScriptParserOptions } from "./javascript.js";
 
@@ -119,6 +120,11 @@ function refreshCompanion(
   filePath: string,
   parserOptions: NormalizedParserOptions,
 ): void {
+  // That parser resolves `./X.svelte` to its own translation, never to the
+  // companion, so its programs have nothing to refresh. Parsing the companion
+  // path with it only makes it rebuild its program around a file the hook
+  // does not serve it.
+  if (usesOwnTranslationParser(parserOptions)) return;
   if (
     parserOptions.projectService != null ||
     parserOptions.EXPERIMENTAL_useProjectService != null
