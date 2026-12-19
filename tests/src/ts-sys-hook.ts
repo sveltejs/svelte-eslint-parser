@@ -4207,6 +4207,95 @@ void focus;`,
   }
 });
 
+describeSvelte5("event attributes typed from `svelte/elements`", () => {
+  const compilerOptions: ts.CompilerOptions = {
+    paths: {
+      svelte: [svelteTypesPath],
+      "svelte/elements": [
+        path.join(
+          path.dirname(require2.resolve("svelte/package.json")),
+          "elements.d.ts",
+        ),
+      ],
+    },
+  };
+  const component = `<script lang="ts">
+  let { value }: { value: string } = $props();
+</script>
+<p>{value}</p>`;
+  const customElement = `declare module "svelte/elements" {
+  interface SvelteHTMLElements {
+    "my-element": HTMLAttributes<HTMLElement> & {
+      "onmy-event"?: (event: CustomEvent<{ id: number }>) => void;
+    };
+  }
+}
+import type { HTMLAttributes } from "svelte/elements";`;
+  for (const { name, script, template, errors } of [
+    {
+      name: "types a handler on `svelte:window`",
+      template: `<svelte:window onpointerdown={(event) => event.pointerId.toFixed()} />`,
+      errors: [],
+    },
+    {
+      name: "types a handler on `svelte:document`",
+      template: `<svelte:document onvisibilitychange={(event) => event.timeStamp.toFixed()} />`,
+      errors: [],
+    },
+    {
+      name: "types a handler on `svelte:body`",
+      template: `<svelte:body onkeydown={(event) => event.key.trim()} />`,
+      errors: [],
+    },
+    {
+      name: "types the `onerror` handler on `svelte:boundary`",
+      template: `<svelte:boundary onerror={(error, reset) => { void error; reset(); }}><p></p></svelte:boundary>`,
+      errors: [],
+    },
+    {
+      name: "rejects misuse of a `svelte:boundary` handler parameter",
+      template: `<svelte:boundary onerror={(error, reset) => { void error; reset(1); }}><p></p></svelte:boundary>`,
+      errors: [2554],
+    },
+    {
+      name: "types a capture handler on an HTML element",
+      template: `<button onclickcapture={(event) => event.clientX.toFixed()}></button>`,
+      errors: [],
+    },
+    {
+      name: "types a handler a custom element declares",
+      script: customElement,
+      template: `<my-element onmy-event={(event) => event.detail.id.toFixed()}></my-element>`,
+      errors: [],
+    },
+    {
+      name: "rejects misuse of a handler parameter a custom element declares",
+      script: customElement,
+      template: `<my-element onmy-event={(event) => event.detail.id.trim()}></my-element>`,
+      errors: [2339],
+    },
+  ] as {
+    name: string;
+    script?: string;
+    template: string;
+    errors: number[];
+  }[]) {
+    it(name, () => {
+      const diagnostics = realResolutionDiagnostics(component, script ?? "", {
+        template,
+        compilerOptions,
+      });
+      assert.deepStrictEqual(
+        diagnostics.map((d) => d.code),
+        errors,
+        diagnostics
+          .map((d) => ts.flattenDiagnosticMessageText(d.messageText, " "))
+          .join("\n"),
+      );
+    });
+  }
+});
+
 describeSvelte5(
   "discriminated union props selected by static attributes",
   () => {
