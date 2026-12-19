@@ -37,7 +37,7 @@ jobs:
       # Only used as one signal. It does not comment or label in silent mode.
       - id: agentscan
         if: github.event_name == 'pull_request_target'
-        uses: MatteoGabriele/agentscan-action@7ad606f1e21df2119da8be99b763f282a670a1c5 # v2.8.0
+        uses: MatteoGabriele/agentscan-action@cf04c35d68aaf0f556a82d91f02d455a6e6d8823 # v2.8.1
         continue-on-error: true
         with:
           mode: silent
