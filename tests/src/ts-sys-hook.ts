@@ -5,6 +5,7 @@ import os from "os";
 import path from "path";
 import { createRequire } from "module";
 import { spawnSync } from "child_process";
+import { pathToFileURL } from "url";
 import ts from "typescript";
 import { parseForESLint } from "../../src/index.js";
 import { normalizeParserOptions } from "../../src/parser/parser-options.js";
@@ -3568,6 +3569,73 @@ module.exports = { version: ${JSON.stringify(version)}, sys: {
       assert.strictEqual(child.status, 0, child.stdout + child.stderr);
       assert.strictEqual(child.stdout.trim(), "1.0.0 true", child.stderr);
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("several copies of this package", () => {
+  // e.g. one nested under a plugin. The copy imported last wraps `ts.sys`
+  // outermost, so it answers TypeScript's reads, while another copy parses.
+  it("shares the hook, so the patched `ts.sys` serves what any copy parsed", () => {
+    const copyRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "ts-sys-hook-copy-"),
+    );
+    const dir = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "ts-sys-hook-copies-")),
+    );
+    try {
+      fs.cpSync(path.resolve("src"), path.join(copyRoot, "src"), {
+        recursive: true,
+      });
+      fs.writeFileSync(
+        path.join(copyRoot, "package.json"),
+        JSON.stringify({ type: "module" }),
+      );
+      // So the copy resolves the same dependencies.
+      fs.symlinkSync(
+        path.resolve("node_modules"),
+        path.join(copyRoot, "node_modules"),
+        "dir",
+      );
+      const foo = path.join(dir, "Foo.svelte");
+      fs.writeFileSync(
+        foo,
+        '<script lang="ts">export let count: number;</script>',
+      );
+      const script = `
+        import assert from "node:assert/strict";
+        import { createRequire } from "node:module";
+        import * as tsParser from "@typescript-eslint/parser";
+        const parsing = await import(${JSON.stringify(new URL("../../src/index.ts", import.meta.url).href)});
+        const hook = await import(${JSON.stringify(new URL("../../src/ts-sys-hook.ts", import.meta.url).href)});
+        await import(${JSON.stringify(pathToFileURL(path.join(copyRoot, "src/index.ts")).href)});
+        const ts = createRequire(import.meta.url)("typescript");
+        const companion = ${JSON.stringify(`${foo}.ts`)};
+        // TypeScript reads the companion, e.g. for an importer.
+        assert.match(ts.sys.readFile(companion), /count: number/);
+        // An unsaved edit, parsed by the copy imported first. That copy must
+        // know the companion TypeScript holds is stale.
+        parsing.parseForESLint('<script lang="ts">export let count: string;</script>', { filePath: ${JSON.stringify(foo)}, parser: tsParser });
+        assert.notEqual(hook.getCompanionToRefresh(${JSON.stringify(foo)}), null);
+        assert.match(ts.sys.readFile(companion), /count: string/);
+      `;
+      const child = spawnSync(
+        process.execPath,
+        ["--import", "tsx/esm", "--input-type=module", "-e", script],
+        {
+          encoding: "utf8",
+          timeout: 30000,
+          env: {
+            // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
+            ...process.env,
+            SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+          },
+        },
+      );
+      assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+    } finally {
+      fs.rmSync(copyRoot, { recursive: true, force: true });
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
