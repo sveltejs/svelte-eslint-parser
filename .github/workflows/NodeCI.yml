@@ -88,7 +88,8 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Test
         run: pnpm run test
-  test-with-ts-sys-hook:
+  # The other test jobs run with the ts.sys hook on, which is the default.
+  test-without-ts-sys-hook:
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -105,9 +106,9 @@ jobs:
       - name: Install legacy Svelte
         if: matrix.svelte-version != 5
         run: pnpm install -D svelte@${{ matrix.svelte-version }}
-      - name: Test with ts.sys hook enabled
+      - name: Test with ts.sys hook turned off
         env:
-          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1"
+          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "0"
         run: pnpm run test
   update-fixtures:
     runs-on: ubuntu-latest
