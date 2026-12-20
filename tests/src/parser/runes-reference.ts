@@ -1,7 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "assert";
 import * as tsParser from "@typescript-eslint/parser";
-import { compile } from "svelte/compiler";
+import semver from "semver";
+import { compile, VERSION } from "svelte/compiler";
 import { parseForESLint } from "../../../src/index.js";
 import { svelteVersion } from "../../../src/parser/svelte-version.js";
 
@@ -62,6 +63,10 @@ const cases: Record<string, Case[]> = {
     { code: "{#if true}{const $state = 1}{/if}\n", runes: false },
   ],
   "a store subscription": [
+    {
+      code: `${script("import { writable } from 'svelte/store'; const state = writable(0);")}{#each [] as { a = $state }}{/each}\n`,
+      runes: false,
+    },
     { code: script("let state = 1; let a = $state;"), runes: false },
     {
       code: script(
@@ -110,7 +115,13 @@ const cases: Record<string, Case[]> = {
     { code: script("class A { a = $state(0); }"), runes: true },
     { code: script("let o = {}; let a = o[$state.snapshot(1)];"), runes: true },
     { code: "{#each [] as { a = $state.snapshot(1) }}{/each}\n", runes: true },
-    { code: "{#each [] as { a = $state }}{/each}\n", runes: true },
+    {
+      code: "{#each [] as { a = $state }}{/each}\n",
+      runes: true,
+      compileError: semver.gte(VERSION, "5.63.0")
+        ? "rune_missing_parentheses"
+        : undefined,
+    },
     { code: "{#each [] as { [$state.snapshot(1)]: a }}{/each}\n", runes: true },
     { code: script("function f(a = $state.snapshot(1)) {}"), runes: true },
     {
