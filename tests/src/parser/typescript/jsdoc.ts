@@ -195,6 +195,8 @@ consume(read(result));
           const code = `
 const a = $derived(/** @type {const} */ ([1, "two"]));
 const b = $derived.deep(/** @type {const} */ ([1, "two"]));
+/** @type {{ get: (i: string) => number }} */
+export const c = $derived.deep({ get: (i) => i.length });
 `;
           const result = parseForESLint(
             file.endsWith(".js") ? code : `<script>${code}</script>`,
@@ -212,11 +214,17 @@ const b = $derived.deep(/** @type {const} */ ([1, "two"]));
           traverseNodes(result.ast, {
             visitorKeys: result.visitorKeys,
             enterNode(node) {
-              if (node.type !== "VariableDeclarator") return;
+              const target =
+                node.type === "VariableDeclarator"
+                  ? node.id
+                  : node.type === "ArrowFunctionExpression"
+                    ? node.params[0]
+                    : null;
+              if (!target) return;
               types.push(
                 checker.typeToString(
                   checker.getTypeAtLocation(
-                    result.services.esTreeNodeToTSNodeMap.get(node.id),
+                    result.services.esTreeNodeToTSNodeMap.get(target),
                   ),
                 ),
               );
@@ -228,6 +236,8 @@ const b = $derived.deep(/** @type {const} */ ([1, "two"]));
           assert.deepStrictEqual(types, [
             'readonly [1, "two"]',
             'readonly [1, "two"]',
+            "{ get: (i: string) => number; }",
+            "string",
           ]);
         });
       }

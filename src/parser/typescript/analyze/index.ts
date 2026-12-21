@@ -25,7 +25,7 @@ import type { NormalizedParserOptions } from "../../parser-options.js";
 import { setParent } from "../set-parent.js";
 import { getGlobalsForSvelte, globalsForRunes } from "../../globals.js";
 import {
-  getStoresNamedLikeRunes,
+  getRuneNamesWithStoreType,
   skipTypes,
   type SvelteParseContext,
 } from "../../svelte-parse-context.js";
@@ -118,7 +118,8 @@ export function analyzeTypeScriptInSvelte(
 
   ctx._beforeResult = result;
 
-  const storeNames = getStoresNamedLikeRunes(
+  setParent(result);
+  const storeNames = getRuneNamesWithStoreType(
     result.scopeManager as eslint.Scope.ScopeManager,
     context.moduleScriptRange ?? null,
   );
@@ -173,6 +174,8 @@ export function analyzeTypeScriptInSvelte(
     context.svelteParseContext,
     storeNames,
     derivedHelperId,
+    // TypeScript does not use JSDoc types in TypeScript code.
+    isJavaScript ? code.script + code.render + code.rootScope : null,
   )) {
     // Only `$derived(...)` in `<script>` is transformed. A declaration tag in
     // the template only lives while its enclosing blocks are rendered, so its
@@ -272,7 +275,9 @@ export function analyzeTypeScript(
     derivedHelperId,
   );
 
-  if (!attrs.lang || attrs.lang === "js" || attrs.lang === "javascript") {
+  const isJavaScript =
+    !attrs.lang || attrs.lang === "js" || attrs.lang === "javascript";
+  if (isJavaScript) {
     ctx.appendVirtualScript("\n");
   }
 
@@ -283,6 +288,7 @@ export function analyzeTypeScript(
         svelteParseContext,
         storeNames,
         derivedHelperId,
+        isJavaScript ? code : null,
       ),
     ],
     ctx,
@@ -788,6 +794,8 @@ function* analyzeDollarDerivedScopes(
   /** The rune names that are store subscriptions. */
   storeNames: ReadonlySet<string>,
   derivedHelperId: string,
+  /** The code to look for JSDoc `@type` comments in. `null` to skip it. */
+  jsDocCode: string | null,
 ): Iterable<TransformInfo> {
   // No processing is needed if the user is determined not to be in Runes mode.
   if (svelteParseContext.runes === false) return;
@@ -814,7 +822,7 @@ function* analyzeDollarDerivedScopes(
     ) {
       continue;
     }
-    const wrapper = getDerivedWrapper(node, result);
+    const wrapper = getDerivedWrapper(node, result, jsDocCode);
     yield {
       node,
       transform: (ctx, nested) =>
@@ -841,29 +849,26 @@ type DerivedWrapper = {
 function getDerivedWrapper(
   derivedCall: TSESTree.CallExpression,
   result: TSESParseForESLintResult,
+  jsDocCode: string | null,
 ): DerivedWrapper {
   let hasAwait = false;
   let hasFunctionBinding = false;
   let hasUntypedCallback = false;
-  visit(derivedCall.arguments[0], null, {
-    inFunction: false,
-    inArrow: false,
-    inCall: false,
-  });
+  visit(derivedCall.arguments[0], null, { inFunction: false, inArrow: false });
   return {
     async: hasAwait,
     arrow:
       hasFunctionBinding ||
-      (hasUntypedCallback && hasContextualType(derivedCall)),
+      (hasUntypedCallback && hasContextualType(derivedCall, result, jsDocCode)),
   };
 
   /** Look for the syntax that depends on the code around the argument. */
   function visit(
     node: TSESTree.Node,
     parent: TSESTree.Node | null,
-    state: { inFunction: boolean; inArrow: boolean; inCall: boolean },
+    state: { inFunction: boolean; inArrow: boolean },
   ) {
-    let { inFunction, inArrow, inCall } = state;
+    let { inFunction, inArrow } = state;
     if (node.type === "AwaitExpression") {
       hasAwait ||= !inFunction && !inArrow;
     } else if (
@@ -879,13 +884,9 @@ function getDerivedWrapper(
       node.type === "FunctionDeclaration" ||
       node.type === "ArrowFunctionExpression"
     ) {
-      hasUntypedCallback ||=
-        !inFunction &&
-        !inArrow &&
-        !inCall &&
-        node.params.some(
-          (param) => !("typeAnnotation" in param && param.typeAnnotation),
-        );
+      hasUntypedCallback ||= node.params.some(
+        (param) => !("typeAnnotation" in param && param.typeAnnotation),
+      );
       if (node.type === "ArrowFunctionExpression") inArrow = true;
       else inFunction = true;
     } else if (
@@ -894,16 +895,10 @@ function getDerivedWrapper(
       (parent?.type === "PropertyDefinition" && parent.value === node)
     ) {
       inFunction = true;
-    } else if (
-      node.type === "CallExpression" ||
-      node.type === "NewExpression"
-    ) {
-      // The callee gives the types to these callbacks.
-      inCall = true;
     }
     for (const key of getKeys(node, result.visitorKeys)) {
       for (const child of getNodes(node, key)) {
-        visit(child as TSESTree.Node, node, { inFunction, inArrow, inCall });
+        visit(child as TSESTree.Node, node, { inFunction, inArrow });
       }
     }
   }
@@ -925,7 +920,11 @@ function getDerivedWrapper(
 }
 
 /** Checks whether the types around the given `$derived(...)` call can give a type to its argument. */
-function hasContextualType(derivedCall: TSESTree.CallExpression): boolean {
+function hasContextualType(
+  derivedCall: TSESTree.CallExpression,
+  result: TSESParseForESLintResult,
+  jsDocCode: string | null,
+): boolean {
   if (
     derivedCall.typeArguments ||
     // e.g. `($derived<T>)(...)` and `($derived as F)(...)`
@@ -935,13 +934,34 @@ function hasContextualType(derivedCall: TSESTree.CallExpression): boolean {
   ) {
     return true;
   }
-  const parent = derivedCall.parent;
+  let parent: TSESTree.Node = derivedCall.parent;
+  while (parent.type === "TSNonNullExpression") parent = parent.parent;
+  if (parent.type === "VariableDeclarator") {
+    return (
+      Boolean(parent.id.typeAnnotation) ||
+      (jsDocCode != null &&
+        hasJSDocTypeComment(
+          // The comment is before `export`.
+          parent.parent.parent.type === "ExportNamedDeclaration"
+            ? parent.parent.parent
+            : parent.parent,
+          result,
+          jsDocCode,
+        ))
+    );
+  }
+  if (parent.type === "PropertyDefinition") {
+    return (
+      Boolean(parent.typeAnnotation) ||
+      (jsDocCode != null && hasJSDocTypeComment(parent, result, jsDocCode))
+    );
+  }
   return (
-    (parent.type === "VariableDeclarator" &&
-      Boolean(parent.id.typeAnnotation)) ||
-    (parent.type === "PropertyDefinition" && Boolean(parent.typeAnnotation)) ||
+    // e.g. `this.a = $derived(...)`
+    parent.type === "AssignmentExpression" ||
     parent.type === "TSSatisfiesExpression" ||
-    parent.type === "TSAsExpression"
+    parent.type === "TSAsExpression" ||
+    parent.type === "TSTypeAssertion"
   );
 }
 
@@ -1207,12 +1227,12 @@ function getStaticPropertyKey(prop: TSESTree.Property): string | null {
 }
 
 /**
- * Checks whether the given statement has a JSDoc comment with a `@type` tag.
+ * Checks whether the given statement or class field has a JSDoc comment with a `@type` tag.
  * e.g. `/** @type {Props} *\/ let { value = $bindable() } = $props();`
  * Other comments may be between them, like TypeScript allows.
  */
 function hasJSDocTypeComment(
-  statement: TSESTree.VariableDeclaration,
+  statement: TSESTree.Node,
   result: TSESParseForESLintResult,
   code: string,
 ): boolean {
@@ -1655,11 +1675,9 @@ function transformForDollarDerived(
       if (!expr) {
         return false;
       }
-      node.arguments[0] = expr;
-      expr.parent = node;
-      if (node.typeArguments) {
-        moveReferencesAfterArgument(node.typeArguments, expr, scope);
-      }
+      node.arguments[0] = expr.node;
+      expr.node.parent = node;
+      putReferencesAfterCallee(expr.references, node.callee, scope);
       return true;
     },
   });
@@ -1676,7 +1694,7 @@ function transformForDollarDerived(
     wrapperCall: TSESTree.CallExpression,
     scope: eslint.Scope.Scope,
     scopeManager: eslint.Scope.ScopeManager,
-  ): TSESTree.Expression | null {
+  ): UnwrappedExpression | null {
     const fn = wrapperCall.arguments[0];
     if (
       wrapperCall.callee.type !== "Identifier" ||
@@ -1687,15 +1705,16 @@ function transformForDollarDerived(
       return null;
     }
     removeIdentifierReference(wrapperCall.callee, scope);
+    const references = [...scopeManager.acquire(fn as ESTree.Node)!.references];
     removeFunctionScope(fn, scopeManager);
-    return fn.body;
+    return { node: fn.body, references };
   }
 
   /** Get `expr` from the hoisted function, and remove the scopes of the functions. */
   function unwrapFunction(
     wrapperCall: TSESTree.CallExpression,
     scopeManager: eslint.Scope.ScopeManager,
-  ): TSESTree.Expression | null {
+  ): UnwrappedExpression | null {
     if (
       wrapperCall.arguments.length !== 0 ||
       wrapperCall.callee.type !== "ArrowFunctionExpression" ||
@@ -1731,46 +1750,45 @@ function transformForDollarDerived(
       fnNode.params[0].typeAnnotation.typeAnnotation.typeName,
       fnScope,
     );
+    const references = [...fnScope.references];
     removeFunctionScope(fnNode, scopeManager);
     const arrowScope = scopeManager.acquire(wrapperCall.callee as ESTree.Node)!;
     removeIdentifierVariable(thisTypeNode.id, arrowScope);
     removeIdentifierReference(returnNode.argument.callee, arrowScope);
     removeFunctionScope(wrapperCall.callee, scopeManager);
-    return fnNode.body.body[0].argument;
+    return { node: fnNode.body.body[0].argument, references };
   }
 }
 
+type UnwrappedExpression = {
+  node: TSESTree.Expression;
+  /** The references in the scope of the wrapper, in the order typescript-eslint visits them. */
+  references: eslint.Scope.Reference[];
+};
+
 /**
- * Move the references in the type arguments after the ones in the argument.
- * typescript-eslint visits the arguments of a call before its type arguments.
+ * Put the references of the argument right after the ones of the callee, and keep their order.
+ * typescript-eslint visits the callee, the arguments, and then the type arguments,
+ * so the order is not always the order in the code.
  */
-function moveReferencesAfterArgument(
-  typeArguments: TSESTree.TSTypeParameterInstantiation,
-  argument: TSESTree.Expression,
+function putReferencesAfterCallee(
+  references: eslint.Scope.Reference[],
+  callee: TSESTree.Node,
   scope: eslint.Scope.Scope,
 ) {
-  for (
-    let target: eslint.Scope.Scope | null = scope;
-    target;
-    target = target.upper
-  ) {
-    for (const references of [target.references, target.through]) {
-      const moved = references.filter((ref) => isIn(ref, typeArguments));
-      const last = references.filter((ref) => isIn(ref, argument)).pop();
-      if (!moved.length || !last) continue;
-      const rest = references.filter((ref) => !moved.includes(ref));
-      rest.splice(rest.indexOf(last) + 1, 0, ...moved);
-      references.splice(0, references.length, ...rest);
+  const moved = new Set(references);
+  const rest = scope.references.filter((ref) => !moved.has(ref));
+  let index = 0;
+  rest.forEach(({ identifier }, i) => {
+    if (
+      callee.range[0] <= identifier.range![0] &&
+      identifier.range![1] <= callee.range[1]
+    ) {
+      index = i + 1;
     }
-  }
-
-  /** Checks whether the reference is in the node. */
-  function isIn(reference: eslint.Scope.Reference, node: TSESTree.Node) {
-    return (
-      node.range[0] <= reference.identifier.range![0] &&
-      reference.identifier.range![1] <= node.range[1]
-    );
-  }
+  });
+  rest.splice(index, 0, ...references);
+  scope.references.splice(0, scope.references.length, ...rest);
 }
 
 /**

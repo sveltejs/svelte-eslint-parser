@@ -17,7 +17,7 @@ import {
 import { addElementToSortedArray } from "../utils/index.js";
 import type { NormalizedParserOptions } from "./parser-options.js";
 import {
-  getStoresNamedLikeRunes,
+  getStoreReferencesNamedLikeRunes,
   type SvelteParseContext,
 } from "./svelte-parse-context.js";
 import { getGlobalsForSvelte } from "./globals.js";
@@ -131,13 +131,16 @@ export function analyzeStoreScope(
   const toBeMarkAsUsedReferences: eslint.Scope.Reference[] = [];
 
   const globals = getGlobalsForSvelte(svelteParseContext);
-  const storeNames = getStoresNamedLikeRunes(scopeManager, moduleScriptRange);
+  const storeReferences = getStoreReferencesNamedLikeRunes(
+    scopeManager,
+    moduleScriptRange,
+  );
 
   for (const reference of [...scopeManager.globalScope!.through]) {
     if (
       reference.identifier.name.startsWith("$") &&
       (!globals.includes(reference.identifier.name as never) ||
-        storeNames.has(reference.identifier.name))
+        storeReferences.has(reference))
     ) {
       const realName = reference.identifier.name.slice(1);
       const variable = moduleScope.set.get(realName);
@@ -155,9 +158,18 @@ export function analyzeStoreScope(
         reference.isReadOnly = () => true;
         reference.isRead = () => true;
 
-        addReference(variable.references, reference);
+        if (!variable.references.includes(reference)) {
+          addReference(variable.references, reference);
+        }
         reference.resolved = variable;
-        removeReferenceFromThrough(reference, moduleScope);
+        // Other references with the same name can be runes in the module script.
+        for (
+          let scope: eslint.Scope.Scope | null = moduleScope;
+          scope;
+          scope = scope.upper
+        ) {
+          scope.through = scope.through.filter((ref) => ref !== reference);
+        }
       }
     }
   }
