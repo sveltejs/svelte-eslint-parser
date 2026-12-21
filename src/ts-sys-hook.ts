@@ -541,7 +541,12 @@ function getFallbackParserOptions(): NormalizedParserOptions | null {
       parser: loadNewestModule("@typescript-eslint/parser"),
     });
   } catch {
-    fallbackParserOptions = null;
+    // The parser may only be reachable through `typescript-eslint`.
+    const [parser] = loadModuleCopies<NormalizedParserOptions["parser"]>(
+      "@typescript-eslint/parser",
+      ["typescript-eslint"],
+    );
+    fallbackParserOptions = parser ? normalizeParserOptions({ parser }) : null;
   }
   return fallbackParserOptions;
 }
@@ -814,21 +819,36 @@ const TYPESCRIPT_USERS = [
   "typescript-eslint",
   "@typescript-eslint/parser",
   "@typescript-eslint/typescript-estree",
+  "@typescript-eslint/project-service",
 ];
 
 /**
- * Load every copy of TypeScript that typescript-eslint may use, so each lands
- * in `require.cache` before the first file is parsed. The patch then happens
- * through `patchAllLoadedTypeScripts`. The newest copy is not enough: the
+ * Load and patch every copy of TypeScript that typescript-eslint may use,
+ * before the first file is parsed. The newest copy is not enough: the
  * linter, the cwd and typescript-eslint can each reach a different one, and a
  * copy patched only at the first `.svelte` parse misses the `.ts` files
  * parsed before it.
  */
-function ensureTypeScriptLoaded(): void {
-  if (loadModuleCopies<TsLike>("typescript", TYPESCRIPT_USERS).length === 0) {
+function loadAndPatchTypeScripts(): void {
+  const copies = loadModuleCopies<TsLike>("typescript", TYPESCRIPT_USERS);
+  if (copies.length === 0) {
     warn(
       "failed to load 'typescript' from the project. The hook has nothing to patch.",
     );
+  }
+  // Project services use this entry point, with its own `sys` before TypeScript 5.3.
+  copies.push(
+    ...loadModuleCopies<TsLike>(
+      "typescript/lib/tsserverlibrary",
+      TYPESCRIPT_USERS,
+      "@typescript-eslint/project-service",
+    ),
+  );
+  // The path of a linked copy may not have a `typescript` folder, so do not
+  // leave these to `patchAllLoadedTypeScripts`.
+  for (const copy of copies) {
+    patchTsSys(copy?.sys);
+    patchProjectService(copy?.server?.ProjectService?.prototype);
   }
 }
 
@@ -855,7 +875,7 @@ export function installTsSysHook(): void {
   // eslint-disable-next-line no-process-env -- intentional opt-in gate
   if (process.env[ENV_FLAG] !== "1") return;
 
-  ensureTypeScriptLoaded();
+  loadAndPatchTypeScripts();
   patchAllLoadedTypeScripts();
   installed = true;
   // Arm a one-shot rescan; see `rememberParserOptions`.
