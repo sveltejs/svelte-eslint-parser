@@ -201,13 +201,13 @@ export function getStoreReferencesNamedLikeRunes(
 }
 
 /**
- * Gets the rune names that need the types of a store.
- * One name cannot have both types, so a name that the module script uses as a rune keeps the types of the rune.
+ * Gets the rune names that are only used as stores,
+ * and the store references whose name the module script also uses as a rune.
  */
-export function getRuneNamesWithStoreType(
+export function classifyStoresNamedLikeRunes(
   scopeManager: ScopeManager,
   moduleScriptRange: [number, number] | null,
-): Set<string> {
+): { names: Set<string>; mixedReferences: Set<Scope.Reference> } {
   const storeReferences = getStoreReferencesNamedLikeRunes(
     scopeManager,
     moduleScriptRange,
@@ -217,14 +217,20 @@ export function getRuneNamesWithStoreType(
   );
   for (const reference of scopeManager.globalScope!.through) {
     if (
-      names.has(reference.identifier.name) &&
       !storeReferences.has(reference) &&
       !isInType(reference.identifier as ESTree.Identifier)
     ) {
       names.delete(reference.identifier.name);
     }
   }
-  return names;
+  return {
+    names,
+    mixedReferences: new Set(
+      [...storeReferences].filter(
+        ({ identifier }) => !names.has(identifier.name),
+      ),
+    ),
+  };
 }
 
 /**
