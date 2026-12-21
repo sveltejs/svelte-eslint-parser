@@ -14,7 +14,7 @@ import {
   analyzeTypeScript,
   analyzeTypeScriptInSvelte,
 } from "./analyze/index.js";
-import { getParser } from "../resolve-parser.js";
+import { getParser, getParserForLang } from "../resolve-parser.js";
 import { setParent } from "./set-parent.js";
 import type { TSESParseForESLintResult } from "./types.js";
 import {
@@ -24,7 +24,7 @@ import {
   getWatchProgramCopiesToRefresh,
   ignoreOwnTranslationReads,
   primeTranslationCache,
-  rememberServedCompanion,
+  PROJECT_SERVICES,
   reloadCompanionInProjectServices,
   usesOwnTranslationParser,
 } from "../../ts-sys-hook.js";
@@ -156,15 +156,16 @@ function refreshCompanion(
     parserOptions.projectService != null ||
     parserOptions.EXPERIMENTAL_useProjectService != null
   ) {
-    const companion = getCompanionToRefresh(filePath);
-    if (companion) {
-      reloadCompanionInProjectServices(companion.filePath);
-      rememberServedCompanion(filePath, companion.code);
-    }
+    const companion = getCompanionToRefresh(filePath, PROJECT_SERVICES);
+    if (companion) reloadCompanionInProjectServices(companion.filePath);
     return;
   }
   if (parserOptions.project == null) return;
-  const companion = getCompanionToRefresh(filePath);
+  // Each script parser can be another typescript-eslint, with its own programs.
+  const companion = getCompanionToRefresh(
+    filePath,
+    getParserForLang("ts", parserOptions.parser),
+  );
   if (!companion) return;
   // Parsing the companion path makes typescript-eslint fire the companion's
   // file watcher in every program that holds it, as it does for a linted file.
@@ -200,10 +201,6 @@ function refreshCompanion(
     // The refresh is best effort. Linting the component itself has succeeded.
   } finally {
     refreshOtherCopies(filePath, companion, parserOptions);
-    // typescript-eslint fires the companion's watchers before it looks for a
-    // program, so they are told even when the parse throws. Retrying the same
-    // code would only redo that work on every parse.
-    rememberServedCompanion(filePath, companion.code);
   }
 }
 
