@@ -523,6 +523,10 @@ function analyzeRuneVariables(
           "<T>(): T | undefined",
         ]);
         appendDeclareNamespaceVirtualScripts(globalName, [
+          "export function deep<T>(initial: T): T;",
+          "export function deep<T>(): T | undefined;",
+        ]);
+        appendDeclareNamespaceVirtualScripts(globalName, [
           "export function eager<T>(value: T): T",
         ]);
         appendDeclareNamespaceVirtualScripts(globalName, [
@@ -542,6 +546,7 @@ function analyzeRuneVariables(
         ]);
         appendDeclareNamespaceVirtualScripts(globalName, [
           "export function by<T>(fn: () => T): T;",
+          "export function deep<T>(expression: T): T;",
         ]);
         break;
       }
@@ -721,7 +726,7 @@ function* analyzeReactiveScopes(
 
 /**
  * Analyze the $derived scopes.
- * Transform source code to provide the correct type information in the `$derived(...)` expression.
+ * Transform source code to provide the correct type information in the `$derived(...)` and `$derived.deep(...)` expressions.
  */
 function* analyzeDollarDerivedScopes(
   result: TSESParseForESLintResult,
@@ -739,18 +744,33 @@ function* analyzeDollarDerivedScopes(
   setParent(result);
   for (const ref of derivedReferences) {
     const derived = ref.identifier;
+    const callee = isDerivedCallee(derived.parent) ? derived.parent : derived;
+    const node = callee.parent;
     if (
-      derived.parent.type === "CallExpression" &&
-      derived.parent.callee === derived &&
-      derived.parent.arguments[0]?.type !== "SpreadElement"
+      node?.type === "CallExpression" &&
+      node.callee === callee &&
+      node.arguments[0]?.type !== "SpreadElement"
     ) {
-      const node = derived.parent;
       yield {
         node,
         transform: (ctx) => transformForDollarDerived(node, ctx),
       };
     }
   }
+}
+
+/** Checks whether the given node is `$derived` or `$derived.deep`. */
+function isDerivedCallee(node: TSESTree.Node): boolean {
+  if (node.type === "MemberExpression") {
+    return (
+      !node.computed &&
+      node.property.type === "Identifier" &&
+      node.property.name === "deep" &&
+      node.object.type === "Identifier" &&
+      node.object.name === "$derived"
+    );
+  }
+  return node.type === "Identifier" && node.name === "$derived";
 }
 
 /**
@@ -1395,7 +1415,7 @@ function transformForReactiveStatement(
 }
 
 /**
- * Transform for `$derived(expr)` to `$derived((()=>{ type This = typeof this;  return fn(); function fn (this: This) { return expr } })())`
+ * Transform for `$derived(expr)` (and `$derived.deep(expr)`) to `$derived((()=>{ type This = typeof this;  return fn(); function fn (this: This) { return expr } })())`
  */
 function transformForDollarDerived(
   derivedCall: TSESTree.CallExpression,
@@ -1414,10 +1434,7 @@ function transformForDollarDerived(
   ctx.restoreContext.addRestoreExpressionProcess<TSESTree.CallExpression>({
     target: "CallExpression" as TSESTree.AST_NODE_TYPES.CallExpression,
     restore: (node, result) => {
-      if (
-        node.callee.type !== "Identifier" ||
-        node.callee.name !== "$derived"
-      ) {
+      if (!isDerivedCallee(node.callee)) {
         return false;
       }
       const arg = node.arguments[0];
