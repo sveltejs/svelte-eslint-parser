@@ -107,12 +107,15 @@ export function hasRuneReference(
   scopeManager: ScopeManager,
   moduleScriptRange: [number, number] | null,
 ): boolean {
-  const storeNames = getStoresNamedLikeRunes(scopeManager, moduleScriptRange);
+  const storeReferences = getStoreReferencesNamedLikeRunes(
+    scopeManager,
+    moduleScriptRange,
+  );
   return scopeManager.globalScope!.through.some(
     (reference) =>
       runeSymbols.includes(reference.identifier.name) &&
       !isInType(reference.identifier as ESTree.Identifier) &&
-      !storeNames.has(reference.identifier.name),
+      !storeReferences.has(reference),
   );
 }
 
@@ -171,25 +174,54 @@ function isPropsCall(node: ESTree.Node | null | undefined): boolean {
 }
 
 /**
- * Gets the rune names that are store subscriptions in the component, such as `$state` when it declares a `state` store.
- * A name in the module script is always a rune, because the module script cannot subscribe to a store.
+ * Gets the references with a rune name that are store subscriptions, such as `$state` when the component declares a `state` store.
+ * A reference in the module script is always a rune, because the module script cannot subscribe to a store.
  */
-export function getStoresNamedLikeRunes(
+export function getStoreReferencesNamedLikeRunes(
   scopeManager: ScopeManager,
   moduleScriptRange: [number, number] | null,
-): Set<string> {
+): Set<Scope.Reference> {
   const topScope =
     scopeManager.scopes.find((scope) => scope.type === "module") ??
     scopeManager.globalScope!;
   const names = new Set(
     runeSymbols.filter((name) => isStoreSubscription(name, topScope)),
   );
-  if (moduleScriptRange && names.size) {
-    const [start, end] = moduleScriptRange;
-    for (const { identifier } of scopeManager.globalScope!.through) {
-      if (start <= identifier.range![0] && identifier.range![1] <= end) {
-        names.delete(identifier.name);
-      }
+  return new Set(
+    scopeManager.globalScope!.through.filter(
+      ({ identifier }) =>
+        names.has(identifier.name) &&
+        !(
+          moduleScriptRange &&
+          moduleScriptRange[0] <= identifier.range![0] &&
+          identifier.range![1] <= moduleScriptRange[1]
+        ),
+    ),
+  );
+}
+
+/**
+ * Gets the rune names that need the types of a store.
+ * One name cannot have both types, so a name that the module script uses as a rune keeps the types of the rune.
+ */
+export function getRuneNamesWithStoreType(
+  scopeManager: ScopeManager,
+  moduleScriptRange: [number, number] | null,
+): Set<string> {
+  const storeReferences = getStoreReferencesNamedLikeRunes(
+    scopeManager,
+    moduleScriptRange,
+  );
+  const names = new Set(
+    Array.from(storeReferences, (reference) => reference.identifier.name),
+  );
+  for (const reference of scopeManager.globalScope!.through) {
+    if (
+      names.has(reference.identifier.name) &&
+      !storeReferences.has(reference) &&
+      !isInType(reference.identifier as ESTree.Identifier)
+    ) {
+      names.delete(reference.identifier.name);
     }
   }
   return names;
