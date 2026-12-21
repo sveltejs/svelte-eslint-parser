@@ -79,6 +79,20 @@ export function getJavaScriptParserOptions(
     if (existing === originalSource) return source;
     return existing ?? getSourceFile(fileName, ...args);
   };
+  // Resolve imports to the same virtual files as the original program, such as
+  // `X.svelte.tsx` of typescript-eslint-parser-for-extra-files.
+  const fileExists = host.fileExists.bind(host);
+  host.fileExists = (fileName) => {
+    if (originalProgram.getSourceFile(fileName)) return true;
+    // TypeScript looks for `X.svelte.ts` first, which the `ts.sys` hook can serve.
+    if (
+      fileName.endsWith(".svelte.ts") &&
+      originalProgram.getSourceFile(`${fileName}x`)
+    ) {
+      return false;
+    }
+    return fileExists(fileName);
+  };
   const program = ts.createProgram({
     rootNames: originalProgram.getRootFileNames(),
     options,

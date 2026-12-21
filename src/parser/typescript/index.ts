@@ -17,6 +17,7 @@ import { setParent } from "./set-parent.js";
 import type { TSESParseForESLintResult } from "./types.js";
 import {
   getCompanionToRefresh,
+  getOwnTranslationToRefresh,
   primeTranslationCache,
   rememberServedCompanion,
   reloadCompanionInProjectServices,
@@ -117,11 +118,11 @@ function refreshCompanion(
   filePath: string,
   parserOptions: NormalizedParserOptions,
 ): void {
-  // That parser resolves `./X.svelte` to its own translation, never to the
-  // companion, so its programs have nothing to refresh. Parsing the companion
-  // path with it only makes it rebuild its program around a file the hook
-  // does not serve it.
-  if (usesOwnTranslationParser(parserOptions)) return;
+  // Without `project`, that parser only calls `@typescript-eslint/parser`.
+  if (parserOptions.project && usesOwnTranslationParser(parserOptions)) {
+    refreshOwnTranslation(filePath, parserOptions);
+    return;
+  }
   if (
     parserOptions.projectService != null ||
     parserOptions.EXPERIMENTAL_useProjectService != null
@@ -173,6 +174,29 @@ function refreshCompanion(
     // program, so they are told even when the parse throws. Retrying the same
     // code would only redo that work on every parse.
     rememberServedCompanion(filePath, companion.code);
+  }
+}
+
+/**
+ * Let a parser with its own `X.svelte.tsx` translation read the saved component
+ * again. It never resolves `./X.svelte` to the companion.
+ */
+function refreshOwnTranslation(
+  filePath: string,
+  parserOptions: NormalizedParserOptions,
+): void {
+  const translationPath = getOwnTranslationToRefresh(filePath);
+  if (translationPath === null) return;
+  // It tells TypeScript that the parsed file and the one parsed before have
+  // changed. So this parse makes the next one read the component again.
+  try {
+    parseScriptWithoutAnalyzeScope(
+      "export {};",
+      { lang: "ts" },
+      { ...parserOptions, filePath: translationPath },
+    );
+  } catch {
+    // The refresh is best effort. Linting the component itself has succeeded.
   }
 }
 

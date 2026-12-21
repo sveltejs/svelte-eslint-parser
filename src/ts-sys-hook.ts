@@ -70,6 +70,12 @@ const SUBPATH_FIELDS = [
   ["exports", "."],
 ] as const;
 
+// The hook serves no companion next to a shipped `X.svelte.d.ts`, so that one
+// comes last, as TypeScript probes it for a relative import.
+const COMPANION_FALLBACKS = [".ts", ".d.ts"] as const;
+// `OWN_TRANSLATION_PARSER` serves `X.svelte.tsx` when there are no shipped types.
+const OWN_TRANSLATION_FALLBACKS = [".ts", ".d.ts", ".tsx"] as const;
+
 type SubpathTarget =
   string | SubpathTarget[] | { [condition: string]: SubpathTarget };
 
@@ -80,6 +86,8 @@ const translations = new Map<string, TranslationEntry>();
 // and only when some reader may not hold the current code, so only those need
 // a refresh after a parse. Keys come from `fileKey`.
 const servedCompanions = new Map<string, Set<string>>();
+// The `.svelte` sources `OWN_TRANSLATION_PARSER` has read. Keys come from `fileKey`.
+const ownTranslationSources = new Map<string, string>();
 const patchedSysObjects = new WeakSet();
 const patchedProjectServicePrototypes = new WeakSet();
 // Project services typescript-eslint has used, seen through `openClientFile`.
@@ -206,7 +214,10 @@ function translateCompanion(companionPath: string): string | null {
 }
 
 /** `packageJsonText` with every `.svelte` subpath target falling back to its `X.svelte.ts` companion. */
-function redirectSvelteSubpathTargets(packageJsonText: string): string {
+function redirectSvelteSubpathTargets(
+  packageJsonText: string,
+  getFallbacks: () => readonly string[],
+): string {
   if (
     !SUBPATH_FIELDS.some(([field]) => packageJsonText.includes(`"${field}"`))
   ) {
@@ -220,12 +231,13 @@ function redirectSvelteSubpathTargets(packageJsonText: string): string {
   }
   if (!isRecord(packageJson)) return packageJsonText;
 
+  const fallbacks = getFallbacks();
   let changed = false;
   for (const [field, prefix] of SUBPATH_FIELDS) {
     const value = packageJson[field];
     const redirected = isSubpathMap(value, prefix)
-      ? redirectSubpathMap(value)
-      : redirectRootTarget(field, value);
+      ? redirectSubpathMap(value, fallbacks)
+      : redirectRootTarget(field, value, fallbacks);
     if (redirected !== value) {
       packageJson[field] = redirected;
       changed = true;
@@ -250,13 +262,18 @@ function isSubpathMap(
 }
 
 /** An `exports` value that is the package root's own target; `imports` has no such form. */
-function redirectRootTarget(field: string, value: unknown): unknown {
+function redirectRootTarget(
+  field: string,
+  value: unknown,
+  fallbacks: readonly string[],
+): unknown {
   if (field !== "exports") return value;
-  return toCompanionTarget(value) ?? value;
+  return toCompanionTarget(value, fallbacks) ?? value;
 }
 
 function redirectSubpathMap(
   subpaths: Record<string, unknown>,
+  fallbacks: readonly string[],
 ): Record<string, unknown> {
   const redirected: Record<string, unknown> = {};
   let changed = false;
@@ -266,7 +283,7 @@ function redirectSubpathMap(
       // with a suffix; only a single trailing `*` is.
       const sibling = mapTargetLeaves(target, (leaf) =>
         isRelative(leaf) && leaf.indexOf("*") === leaf.length - 1
-          ? withCompanionFallback(`${leaf}.svelte`)
+          ? withFallbacks(`${leaf}.svelte`, fallbacks)
           : null,
       );
       if (sibling !== null) {
@@ -274,7 +291,7 @@ function redirectSubpathMap(
         changed = true;
       }
     }
-    const companion = toCompanionTarget(target);
+    const companion = toCompanionTarget(target, fallbacks);
     if (companion !== null) changed = true;
     redirected[subpath] = companion ?? target;
   }
@@ -282,26 +299,33 @@ function redirectSubpathMap(
 }
 
 /**
- * `target` with each `./X.svelte` leaf falling back to `./X.svelte.ts`, or
+ * `target` with each `./X.svelte` leaf falling back to `fallbacks`, or
  * `null` when some leaf is not one. A bare specifier is left to TypeScript's
  * package resolution, which appends `.ts` itself.
  */
-function toCompanionTarget(target: unknown): SubpathTarget | null {
+function toCompanionTarget(
+  target: unknown,
+  fallbacks: readonly string[],
+): SubpathTarget | null {
   return mapTargetLeaves(target, (leaf) =>
     isRelative(leaf) && leaf.endsWith(".svelte")
-      ? withCompanionFallback(leaf)
+      ? withFallbacks(leaf, fallbacks)
       : null,
   );
 }
 
 /**
  * TypeScript tries each entry of a fallback array in turn, so the original
- * `./X.svelte` keeps a real `X.d.svelte.ts` ahead of the companion. The hook
- * serves no companion next to a shipped `X.svelte.d.ts`, so that one comes
- * last, as TypeScript probes it for a relative import.
+ * `./X.svelte` keeps a real `X.d.svelte.ts` ahead of the others.
  */
-function withCompanionFallback(svelteTarget: string): string[] {
-  return [svelteTarget, `${svelteTarget}.ts`, `${svelteTarget}.d.ts`];
+function withFallbacks(
+  svelteTarget: string,
+  fallbacks: readonly string[],
+): string[] {
+  return [
+    svelteTarget,
+    ...fallbacks.map((extension) => `${svelteTarget}${extension}`),
+  ];
 }
 
 function isRelative(target: string): boolean {
@@ -401,6 +425,25 @@ export function rememberServedCompanion(
 }
 
 /**
+ * The `X.svelte.tsx` path to refresh in the programs of `OWN_TRANSLATION_PARSER`,
+ * or `null` when they have the saved source of `sveltePath`.
+ *
+ * That parser only tells TypeScript about changes to the linted `X.svelte`,
+ * while importers resolve to its separate `X.svelte.tsx`.
+ */
+export function getOwnTranslationToRefresh(sveltePath: string): string | null {
+  if (!installed) return null;
+  const key = fileKey(sveltePath);
+  const source = ownTranslationSources.get(key);
+  if (source === undefined) return null;
+  const current = readUtf8(sveltePath);
+  if (current === null || current === source) return null;
+  // Do not retry the same source on every parse.
+  ownTranslationSources.set(key, current);
+  return `${sveltePath}.tsx`;
+}
+
+/**
  * Re-read the companion in every project service that holds it.
  *
  * typescript-eslint's project service does not watch the disk, and only the
@@ -491,13 +534,6 @@ function translateOnDemand(filePath: string): string | null {
 // event and slot types the hook does not give. TypeScript probes `X.svelte.ts`
 // before `X.svelte.tsx`, so a companion would hide that translation.
 const OWN_TRANSLATION_PARSER = "typescript-eslint-parser-for-extra-files";
-// A stack frame in that package, as a path or a `file:` URL.
-const OWN_TRANSLATION_PARSER_FRAME =
-  /node_modules[/\\]typescript-eslint-parser-for-extra-files[/\\]/u;
-// This file, to leave its own frames out. A project folder can have any name.
-const SELF_URL = import.meta.url;
-const SELF_PATH = fileURLToPath(import.meta.url);
-
 /** Whether the script parser in `options` is `OWN_TRANSLATION_PARSER`. */
 export function usesOwnTranslationParser(
   options: NormalizedParserOptions,
@@ -522,24 +558,22 @@ export function usesOwnTranslationParser(
  * compiler options and the virtual `X.svelte.tsx` are not visible here, and
  * TypeScript probes `X.svelte.ts` before `X.svelte.tsx`. Its host wraps each
  * `ts.sys` call two or three frames above this file's frames, so look there.
- * Only called for `.svelte` and companion paths, at about 3 microseconds per
- * call.
+ * Only called for `package.json`, `.svelte` and companion paths.
  */
 function isCalledByOwnTranslationParser(): boolean {
-  return captureStack()
-    .split("\n")
-    .slice(1)
-    .some(
-      (frame) =>
-        !frame.includes(SELF_URL) &&
-        !frame.includes(SELF_PATH) &&
-        OWN_TRANSLATION_PARSER_FRAME.test(frame),
-    );
+  return captureCallerFiles().some(
+    (file) => getPackageName(file) === OWN_TRANSLATION_PARSER,
+  );
 }
 
-/** The current stack, with room for the callers above this file's frames. */
-function captureStack(): string {
-  const limit = Error.stackTraceLimit;
+// A frame without `Error.prepareStackTrace`: `at fn (file:1:2)` or `at file:1:2`.
+const STACK_FRAME_FILE = /(?:\(|\bat (?:async )?)([^()]+):\d+:\d+\)?$/u;
+
+/** The files in the current stack, with room for the callers above this file's frames. */
+function captureCallerFiles(): string[] {
+  const { stackTraceLimit } = Error;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- only put back
+  const prepareStackTrace = Error.prepareStackTrace;
   let changed = false;
   try {
     Error.stackTraceLimit = 12;
@@ -548,11 +582,76 @@ function captureStack(): string {
     // `--frozen-intrinsics` makes it read-only. The default limit of 10 still
     // reaches that parser's frames.
   }
+  let structured = false;
   try {
-    return new Error().stack ?? "";
-  } finally {
-    if (changed) Error.stackTraceLimit = limit;
+    // Do not depend on the format of the stack, which others can change.
+    Error.prepareStackTrace = (_error, callSites) => callSites;
+    structured = true;
+  } catch {
+    // Read-only too.
   }
+  const stack: unknown = new Error().stack;
+  if (structured) Error.prepareStackTrace = prepareStackTrace;
+  if (changed) Error.stackTraceLimit = stackTraceLimit;
+  if (Array.isArray(stack)) {
+    return (stack as NodeJS.CallSite[]).flatMap(
+      (callSite) => callSite.getFileName() ?? [],
+    );
+  }
+  if (typeof stack !== "string") return [];
+  return stack
+    .split("\n")
+    .flatMap((frame) => STACK_FRAME_FILE.exec(frame)?.[1] ?? []);
+}
+
+const packageNames = new Map<string, string | null>();
+
+/**
+ * The name of the package that holds `file`, a path or a `file:` URL. The
+ * folder name is not enough: an npm alias installs a package under any name.
+ */
+function getPackageName(file: string): string | null {
+  let name = packageNames.get(file);
+  if (name !== undefined) return name;
+  name = null;
+  const filePath = file.startsWith("file:") ? fileURLToPath(file) : file;
+  if (path.isAbsolute(filePath)) {
+    let dir = path.dirname(filePath);
+    for (;;) {
+      name = readPackageName(path.join(dir, "package.json"));
+      const parent = path.dirname(dir);
+      if (name !== null || parent === dir) break;
+      dir = parent;
+    }
+  }
+  packageNames.set(file, name);
+  return name;
+}
+
+function readPackageName(packageJsonPath: string): string | null {
+  const text = readUtf8(packageJsonPath);
+  if (text === null) return null;
+  try {
+    const packageJson: unknown = JSON.parse(text);
+    // A nested `{ "type": "commonjs" }` has no name.
+    return isRecord(packageJson) && typeof packageJson.name === "string"
+      ? packageJson.name
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The virtual code to serve for a probed `X.svelte.ts` path, or `null` to fall through. */
+function getServedCompanion(companionPath: string): string | null {
+  if (!isCalledByOwnTranslationParser()) {
+    return translateCompanion(companionPath);
+  }
+  // A real module still hides the component from that parser's `X.svelte.tsx`.
+  if (realFileExists(companionPath)) {
+    warnCompanionConflict(companionPath, companionPath.slice(0, -".ts".length));
+  }
+  return null;
 }
 
 function patchTsSys(sys: TsLike["sys"]): void {
@@ -573,14 +672,16 @@ function patchTsSys(sys: TsLike["sys"]): void {
         // Also counted when left to `OWN_TRANSLATION_PARSER`: TypeScript does
         // reach the hook, which is what the exit-time check asks.
         svelteReadFileCount++;
-        if (!isCalledByOwnTranslationParser()) {
-          const virtual = translateOnDemand(filePath);
-          if (virtual !== null) return virtual;
+        if (isCalledByOwnTranslationParser()) {
+          const text = originalReadFile(filePath, encoding);
+          if (text !== undefined)
+            ownTranslationSources.set(fileKey(filePath), text);
+          return text;
         }
+        const virtual = translateOnDemand(filePath);
+        if (virtual !== null) return virtual;
       } else if (filePath.endsWith(SVELTE_COMPANION_SUFFIX)) {
-        const virtual = isCalledByOwnTranslationParser()
-          ? null
-          : translateCompanion(filePath);
+        const virtual = getServedCompanion(filePath);
         if (virtual !== null) {
           svelteReadFileCount++;
           const key = fileKey(filePath.slice(0, -".ts".length));
@@ -595,7 +696,11 @@ function patchTsSys(sys: TsLike["sys"]): void {
         const packageJsonText = originalReadFile(filePath, encoding);
         return packageJsonText === undefined
           ? undefined
-          : redirectSvelteSubpathTargets(packageJsonText);
+          : redirectSvelteSubpathTargets(packageJsonText, () =>
+              isCalledByOwnTranslationParser()
+                ? OWN_TRANSLATION_FALLBACKS
+                : COMPANION_FALLBACKS,
+            );
       }
     }
     return originalReadFile(filePath, encoding);
@@ -609,8 +714,7 @@ function patchTsSys(sys: TsLike["sys"]): void {
       if (
         typeof filePath === "string" &&
         filePath.endsWith(SVELTE_COMPANION_SUFFIX) &&
-        !isCalledByOwnTranslationParser() &&
-        translateCompanion(filePath) !== null
+        getServedCompanion(filePath) !== null
       ) {
         return true;
       }
@@ -733,6 +837,7 @@ export function installTsSysHook(): void {
 export function _resetTranslationCacheForTesting(): void {
   translations.clear();
   servedCompanions.clear();
+  ownTranslationSources.clear();
   projectServices.clear();
   activeParserOptions = null;
   fallbackParserOptions = undefined;

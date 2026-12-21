@@ -3356,7 +3356,7 @@ describe("public parser API with the experimental hook", () => {
     { name: "when only that parser is used", mixed: false },
     // As under `--frozen-intrinsics`.
     {
-      name: "with a read-only `Error.stackTraceLimit`",
+      name: "with read-only stack trace settings",
       mixed: true,
       frozen: true,
     },
@@ -3378,7 +3378,7 @@ describe("public parser API with the experimental hook", () => {
       import * as tsParser from "@typescript-eslint/parser";
       import * as extraFilesParser from "typescript-eslint-parser-for-extra-files";
       import * as parser from ${JSON.stringify(new URL("../../src/index.ts", import.meta.url).href)};
-      if (${JSON.stringify(Boolean(frozen))}) Object.defineProperty(Error, "stackTraceLimit", { value: Error.stackTraceLimit, writable: false });
+      if (${JSON.stringify(Boolean(frozen))}) for (const key of ["stackTraceLimit", "prepareStackTrace"]) Object.defineProperty(Error, key, { value: Error[key], writable: false });
       // Every file the parser is asked to parse. The companion has nothing to
       // refresh in its programs.
       const parsed = [];
@@ -3438,6 +3438,158 @@ describe("public parser API with the experimental hook", () => {
       assert.doesNotMatch(child.stderr, /WARNING/u);
     });
   }
+});
+
+describe("typescript-eslint-parser-for-extra-files with the hook", () => {
+  /** Runs `body` with the hook in a subprocess, in a folder that has a `tsconfig.json`. */
+  function runWithExtraFiles(body: string) {
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx/esm",
+        "--input-type=module",
+        "-e",
+        `
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import os from "node:os";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+      import ts from "typescript";
+      import * as parser from ${JSON.stringify(new URL("../../src/index.ts", import.meta.url).href)};
+      let extra = await import("typescript-eslint-parser-for-extra-files");
+      const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "extra-files-")));
+      const modules = ${JSON.stringify(path.resolve("node_modules"))};
+      const write = (name, text) => {
+        fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+        fs.writeFileSync(path.join(dir, name), text);
+      };
+      const moduleOf = (type) => "<script " + ${JSON.stringify(svelteVersion.gte(5) ? "module" : 'context="module"')} + ' lang="ts">export const count: ' + type + " = null!;</script>";
+      let options = { project: path.join(dir, "tsconfig.json"), tsconfigRootDir: dir, extraFileExtensions: [".svelte"], disallowAutomaticSingleRunInference: true };
+      const parse = (name, code) => parser.parseForESLint(code ?? fs.readFileSync(path.join(dir, name), "utf8"), { ...options, filePath: path.join(dir, name), parser: extra });
+      /** The type of \`x\` in app.ts. */
+      const typeOfX = () => {
+        const result = extra.parseForESLint(fs.readFileSync(path.join(dir, "app.ts"), "utf8"), { ...options, filePath: path.join(dir, "app.ts") });
+        const checker = result.services.program.getTypeChecker();
+        const id = result.ast.body.at(-1).declaration.declarations[0].id;
+        return checker.typeToString(checker.getTypeAtLocation(result.services.esTreeNodeToTSNodeMap.get(id)));
+      };
+      const filesOf = (result) => result.services.program.getSourceFiles().map((f) => path.basename(f.fileName).toLowerCase()).filter((f) => f.startsWith("foo.svelte."));
+      try {
+        // svelte2tsx output references \`svelte2tsx/svelte-shims\`, resolved from here.
+        fs.symlinkSync(modules, path.join(dir, "node_modules"), "dir");
+        write("tsconfig.json", JSON.stringify({ compilerOptions: {
+          strict: true, allowJs: true, module: "ESNext", moduleResolution: "Bundler",
+          paths: { svelte: [${JSON.stringify(svelteTypesPath)}] },
+        }, include: ["./*"] }));
+        ${body}
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    `,
+      ],
+      {
+        encoding: "utf8",
+        timeout: 30000,
+        env: {
+          // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
+          ...process.env,
+          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+        },
+      },
+    );
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+    assert.ifError(child.error);
+    return child;
+  }
+
+  it("resolves a `package.json` import to its translation", () => {
+    runWithExtraFiles(`
+        write("package.json", JSON.stringify({ name: "app", imports: { "#foo": "./Foo.svelte" } }));
+        write("Foo.svelte", moduleOf("number"));
+        write("app.ts", 'import { count } from "#foo"; export const x = count;');
+        assert.equal(typeOfX(), "number");
+    `);
+  });
+
+  it("refreshes importers after a saved edit", () => {
+    runWithExtraFiles(`
+        write("Foo.svelte", moduleOf("number"));
+        write("app.ts", 'import { count } from "./Foo.svelte"; export const x = count;');
+        assert.equal(typeOfX(), "number");
+        write("Foo.svelte", moduleOf("string"));
+        parse("Foo.svelte");
+        assert.equal(typeOfX(), "string");
+        // Nothing to refresh, so the translation is parsed only once.
+        const parsed = [];
+        const original = extra;
+        extra = { ...original, parseForESLint(code, opts) {
+          parsed.push(path.basename(opts.filePath));
+          return original.parseForESLint(code, opts);
+        } };
+        parse("Foo.svelte");
+        assert.deepEqual(parsed, ["Foo.svelte"]);
+    `);
+  });
+
+  it("refreshes importers in a project service", () => {
+    runWithExtraFiles(`
+        const { project: _, ...rest } = options;
+        options = { ...rest, projectService: true };
+        write("Foo.svelte", moduleOf("number"));
+        write("app.ts", 'import { count } from "./Foo.svelte"; export const x = count;');
+        assert.equal(typeOfX(), "number");
+        parse("Foo.svelte", moduleOf("string"));
+        assert.equal(typeOfX(), "string");
+    `);
+  });
+
+  it("keeps its translation for a JavaScript component", () => {
+    runWithExtraFiles(`
+        write("Foo.svelte", moduleOf("number"));
+        write("Bar.svelte", '<script>import Foo from "./Foo.svelte";</script><Foo />');
+        assert.deepEqual(filesOf(parse("Bar.svelte")), ["foo.svelte.tsx"]);
+    `);
+  });
+
+  it("does not depend on `Error.prepareStackTrace`", () => {
+    runWithExtraFiles(`
+        for (const prepare of [(_, frames) => frames, () => ({}), () => "hidden"]) {
+          Error.prepareStackTrace = prepare;
+          assert.equal(ts.sys.fileExists(path.join(dir, "missing.svelte.ts")), false);
+          assert.equal(Error.prepareStackTrace, prepare);
+          Error.prepareStackTrace = undefined;
+        }
+    `);
+  });
+
+  it("warns when a real module hides the component", () => {
+    const { stderr } = runWithExtraFiles(`
+        write("Foo.svelte", moduleOf("number"));
+        write("Foo.svelte.ts", "export const other = 1;");
+        write("Bar.svelte", '<script lang="ts">import Foo from "./Foo.svelte";</script><Foo />');
+        parse("Bar.svelte");
+    `);
+    assert.match(stderr, /both exist/u);
+  });
+
+  it("recognizes an aliased installation", () => {
+    runWithExtraFiles(`
+        // Copied, because the real path of a link has the package name.
+        const from = path.join(modules, "typescript-eslint-parser-for-extra-files");
+        const alias = path.join(dir, "alias", "node_modules", "extra");
+        fs.cpSync(path.join(from, "lib"), path.join(alias, "lib"), { recursive: true });
+        fs.copyFileSync(path.join(from, "package.json"), path.join(alias, "package.json"));
+        for (const name of ["typescript", "@typescript-eslint", "tinyglobby"]) {
+          fs.symlinkSync(path.join(path.dirname(fs.realpathSync(from)), name), path.join(dir, "alias", "node_modules", name), "dir");
+        }
+        extra = await import(pathToFileURL(path.join(alias, "lib", "index.js")).href);
+        write("Foo.svelte", moduleOf("number"));
+        write("Bar.svelte", '<script lang="ts">import Foo from "./Foo.svelte";</script><Foo />');
+        assert.deepEqual(filesOf(parse("Bar.svelte")), ["foo.svelte.tsx"]);
+    `);
+  });
 });
 
 describe("virtual companion lifecycle", () => {
