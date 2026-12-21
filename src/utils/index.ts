@@ -84,6 +84,18 @@ export function hasTypeInfo(
       | TSESTree.SpreadElement
       | TSESTree.TSEmptyBodyFunctionExpression,
   ): boolean {
+    if (
+      node.type === "TSAsExpression" &&
+      node.typeAnnotation.type === "TSTypeReference" &&
+      node.typeAnnotation.typeName.type === "Identifier" &&
+      node.typeAnnotation.typeName.name === "const"
+    ) {
+      // A const assertion (`x as const`) only narrows the literals in `x`. It does not type what
+      // needs a contextual type, such as the parameter of a callback, so check `x` instead.
+      //   e.g., { a: 1 } as const         → true (literal value)
+      //         { f: (a) => a } as const  → false (untyped callback parameter)
+      return isTypeInfoInternal(node.expression);
+    }
     // Handle expressions
     if (
       node.type.startsWith("TS") ||
