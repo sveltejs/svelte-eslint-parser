@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     branches:
-      - main
+      - v1
 
 permissions: {}
 
@@ -42,7 +42,7 @@ jobs:
           # This expects you to have a script called release which does a build for your packages and calls changeset publish
           publish-script: pnpm run release
           commit-message: "chore: release svelte-eslint-parser"
-          pr-title: "chore: release svelte-eslint-parser"
+          pr-title: "chore: release svelte-eslint-parser (v1)"
           github-token: ${{ secrets.GITHUB_TOKEN }}
         env:
           NPM_CONFIG_PROVENANCE: true
