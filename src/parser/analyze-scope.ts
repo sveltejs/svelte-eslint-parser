@@ -16,7 +16,10 @@ import {
 } from "../scope/index.js";
 import { addElementToSortedArray } from "../utils/index.js";
 import type { NormalizedParserOptions } from "./parser-options.js";
-import type { SvelteParseContext } from "./svelte-parse-context.js";
+import {
+  getStoresNamedLikeRunes,
+  type SvelteParseContext,
+} from "./svelte-parse-context.js";
 import { getGlobalsForSvelte } from "./globals.js";
 import { getESLintScope } from "./eslint-scope.js";
 
@@ -117,6 +120,7 @@ export function analyzeReactiveScope(
 export function analyzeStoreScope(
   scopeManager: eslint.Scope.ScopeManager,
   svelteParseContext: SvelteParseContext,
+  moduleScriptRange: [number, number] | null,
 ): void {
   const moduleScope = scopeManager.scopes.find(
     (scope) => scope.type === "module",
@@ -127,11 +131,13 @@ export function analyzeStoreScope(
   const toBeMarkAsUsedReferences: eslint.Scope.Reference[] = [];
 
   const globals = getGlobalsForSvelte(svelteParseContext);
+  const storeNames = getStoresNamedLikeRunes(scopeManager, moduleScriptRange);
 
   for (const reference of [...scopeManager.globalScope!.through]) {
     if (
       reference.identifier.name.startsWith("$") &&
-      !globals.includes(reference.identifier.name as never)
+      (!globals.includes(reference.identifier.name as never) ||
+        storeNames.has(reference.identifier.name))
     ) {
       const realName = reference.identifier.name.slice(1);
       const variable = moduleScope.set.get(realName);

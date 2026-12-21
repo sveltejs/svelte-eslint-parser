@@ -6,6 +6,7 @@
 		b = $derived.deep({ a: this.a }); // b: { a: number; }, $derived.deep({ a: this.a }): { a: number; }
 	}
 	const foo = new Foo(); // foo: Foo, Foo: typeof Foo
+	name = 'a'; // name: string | null
 </script>
 
 <input bind:value={draft.name} /> <!-- draft.name: string | null -->

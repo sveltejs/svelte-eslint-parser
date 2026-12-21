@@ -103,15 +103,16 @@ function isRunesAsParseContext(
  * Svelte turns on runes mode for such a reference.
  * Call this before the rune names are added to the global scope.
  */
-export function hasRuneReference(scopeManager: ScopeManager): boolean {
-  const topScope =
-    scopeManager.scopes.find((scope) => scope.type === "module") ??
-    scopeManager.globalScope!;
+export function hasRuneReference(
+  scopeManager: ScopeManager,
+  moduleScriptRange: [number, number] | null,
+): boolean {
+  const storeNames = getStoresNamedLikeRunes(scopeManager, moduleScriptRange);
   return scopeManager.globalScope!.through.some(
     (reference) =>
       runeSymbols.includes(reference.identifier.name) &&
       !isInType(reference.identifier) &&
-      !isStoreSubscription(reference.identifier.name, topScope),
+      !storeNames.has(reference.identifier.name),
   );
 }
 
@@ -133,10 +134,7 @@ function isInType(node: ESTree.Node): boolean {
  * such as `$state` when the component declares `state`.
  * This follows the synthetic store bindings in `analyze_component` of `svelte/compiler`.
  */
-export function isStoreSubscription(
-  name: string,
-  topScope: Scope.Scope,
-): boolean {
+function isStoreSubscription(name: string, topScope: Scope.Scope): boolean {
   // Svelte removes the types, so a type does not declare the name.
   const def = topScope.set
     .get(name.slice(1))
@@ -154,8 +152,47 @@ export function isStoreSubscription(
   ) {
     return false;
   }
-  // `$state` is still a rune in `let state = $state(0)`.
-  return def.type !== "Variable" || !isRuneCall(def.node.init);
+  return (
+    def.type !== "Variable" ||
+    // `$state` is still a rune in `let state = $state(0)`.
+    !isRuneCall(def.node.init) ||
+    // A prop such as `let { state } = $props()` can be a store.
+    (name !== "$props" && isPropsCall(def.node.init))
+  );
+}
+
+/** Checks whether the given expression is `$props()`. */
+function isPropsCall(node: ESTree.Node | null | undefined): boolean {
+  const expression = skipTypes(node);
+  return (
+    expression?.type === "CallExpression" &&
+    skipTypes(expression.callee).name === "$props"
+  );
+}
+
+/**
+ * Gets the rune names that are store subscriptions in the component, such as `$state` when it declares a `state` store.
+ * A name in the module script is always a rune, because the module script cannot subscribe to a store.
+ */
+export function getStoresNamedLikeRunes(
+  scopeManager: ScopeManager,
+  moduleScriptRange: [number, number] | null,
+): Set<string> {
+  const topScope =
+    scopeManager.scopes.find((scope) => scope.type === "module") ??
+    scopeManager.globalScope!;
+  const names = new Set(
+    runeSymbols.filter((name) => isStoreSubscription(name, topScope)),
+  );
+  if (moduleScriptRange && names.size) {
+    const [start, end] = moduleScriptRange;
+    for (const { identifier } of scopeManager.globalScope!.through) {
+      if (start <= identifier.range![0] && identifier.range![1] <= end) {
+        names.delete(identifier.name);
+      }
+    }
+  }
+  return names;
 }
 
 /**
