@@ -15,6 +15,9 @@ export class VirtualTypeScriptContext {
 
   private consumedIndex = 0;
 
+  /** The virtual text to insert at offsets of the original code, in order. */
+  private readonly insertions: { offset: number; text: string }[] = [];
+
   private readonly unique = new UniqueIdGenerator();
 
   public _beforeResult: TSESParseForESLintResult | null = null;
@@ -37,6 +40,17 @@ export class VirtualTypeScriptContext {
   }
 
   public appendOriginal(index: number): void {
+    while (this.insertions.length && this.insertions[0].offset <= index) {
+      const { offset, text } = this.insertions.shift()!;
+      // Skip the insertions in code that was skipped.
+      if (offset <= this.consumedIndex) continue;
+      this.appendOriginalCode(offset);
+      this.appendVirtualScript(text);
+    }
+    this.appendOriginalCode(index);
+  }
+
+  private appendOriginalCode(index: number): void {
     if (this.consumedIndex >= index) {
       return;
     }
@@ -52,6 +66,25 @@ export class VirtualTypeScriptContext {
     const start = this.script.length;
     this.script += virtualFragment;
     this.restoreContext.addVirtualFragmentRange(start, this.script.length);
+  }
+
+  /**
+   * Use another name for the given identifiers in the virtual code.
+   * The original name is restored after parsing.
+   */
+  public renameIdentifiers(
+    identifiers: { name: string; range?: [number, number] }[],
+    newName: string,
+  ): void {
+    for (const { name, range } of identifiers) {
+      this.insertions.push({
+        offset: range![1],
+        // The new name starts with the original name.
+        text: newName.slice(name.length),
+      });
+      this.restoreContext.addRenamedIdentifier(newName, name);
+    }
+    this.insertions.sort((a, b) => a.offset - b.offset);
   }
 
   public generateUniqueId(base: string): string {

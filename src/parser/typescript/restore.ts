@@ -45,6 +45,9 @@ export class RestoreContext {
   private readonly restoreExpressionProcesses: RestoreExpressionProcess<TSESTree.Expression>[] =
     [];
 
+  /** The names in the virtual code and their original names. */
+  private readonly renamedIdentifiers = new Map<string, string>();
+
   public constructor(code: string) {
     this.originalLocs = new LinesAndColumns(code);
   }
@@ -57,6 +60,10 @@ export class RestoreContext {
     process: RestoreExpressionProcess<T>,
   ): void {
     this.restoreExpressionProcesses.push(process as never);
+  }
+
+  public addRenamedIdentifier(newName: string, originalName: string): void {
+    this.renamedIdentifiers.set(newName, originalName);
   }
 
   public addOffset(offset: { original: number; dist: number }): void {
@@ -86,6 +93,7 @@ export class RestoreContext {
 
     restoreStatements(result, this.restoreStatementProcesses);
     restoreExpressions(result, this.restoreExpressionProcesses);
+    restoreIdentifierNames(result, this.renamedIdentifiers);
 
     // Adjust program node location
     const firstOffset = Math.min(
@@ -226,6 +234,28 @@ function restoreStatements(
         break;
       }
     }
+  }
+}
+
+/** Restore the names of the renamed identifiers */
+function restoreIdentifierNames(
+  result: TSESParseForESLintResult,
+  renamedIdentifiers: ReadonlyMap<string, string>,
+) {
+  if (!renamedIdentifiers.size) return;
+  traverseNodes(result.ast, {
+    visitorKeys: result.visitorKeys,
+    enterNode(node) {
+      if (node.type === "Identifier") {
+        node.name = renamedIdentifiers.get(node.name) ?? node.name;
+      }
+    },
+    leaveNode() {
+      /* noop */
+    },
+  });
+  for (const token of result.ast.tokens || []) {
+    token.value = renamedIdentifiers.get(token.value) ?? token.value;
   }
 }
 

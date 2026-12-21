@@ -25,7 +25,7 @@ import type { NormalizedParserOptions } from "../../parser-options.js";
 import { setParent } from "../set-parent.js";
 import { getGlobalsForSvelte, globalsForRunes } from "../../globals.js";
 import {
-  getRuneNamesWithStoreType,
+  classifyStoresNamedLikeRunes,
   skipTypes,
   type SvelteParseContext,
 } from "../../svelte-parse-context.js";
@@ -119,15 +119,17 @@ export function analyzeTypeScriptInSvelte(
   ctx._beforeResult = result;
 
   setParent(result);
-  const storeNames = getRuneNamesWithStoreType(
-    result.scopeManager as eslint.Scope.ScopeManager,
-    context.moduleScriptRange ?? null,
-  );
+  const { names: storeNames, mixedReferences: mixedStoreReferences } =
+    classifyStoresNamedLikeRunes(
+      result.scopeManager as eslint.Scope.ScopeManager,
+      context.moduleScriptRange ?? null,
+    );
   const derivedHelperId = ctx.generateUniqueId("$derivedArgument");
   analyzeStoreReferenceNames(
     result,
     context.svelteParseContext,
     storeNames,
+    mixedStoreReferences,
     ctx,
   );
 
@@ -173,6 +175,7 @@ export function analyzeTypeScriptInSvelte(
     result,
     context.svelteParseContext,
     storeNames,
+    mixedStoreReferences,
     derivedHelperId,
     // TypeScript does not use JSDoc types in TypeScript code.
     isJavaScript ? code.script + code.render + code.rootScope : null,
@@ -287,6 +290,7 @@ export function analyzeTypeScript(
         result,
         svelteParseContext,
         storeNames,
+        new Set(),
         derivedHelperId,
         isJavaScript ? code : null,
       ),
@@ -319,6 +323,8 @@ function analyzeStoreReferenceNames(
   result: TSESParseForESLintResult,
   svelteParseContext: SvelteParseContext,
   storeNames: ReadonlySet<string>,
+  /** The store references whose name is also used as a rune. */
+  mixedStoreReferences: ReadonlySet<eslint.Scope.Reference>,
   ctx: VirtualTypeScriptContext,
 ) {
   const globals = getGlobalsForSvelte(svelteParseContext);
@@ -326,7 +332,8 @@ function analyzeStoreReferenceNames(
   const programScope = getProgramScope(
     scopeManager as eslint.Scope.ScopeManager,
   );
-  const maybeStoreRefNames = new Set<string>();
+  /** The names in the virtual code and the names of the stores. */
+  const maybeStoreRefNames = new Map<string, string>();
 
   for (const reference of scopeManager.globalScope!.through) {
     if (
@@ -338,8 +345,25 @@ function analyzeStoreReferenceNames(
       // Ignore if it is already defined.
       !programScope.set.has(reference.identifier.name)
     ) {
-      maybeStoreRefNames.add(reference.identifier.name);
+      maybeStoreRefNames.set(
+        reference.identifier.name,
+        reference.identifier.name.slice(1),
+      );
     }
+  }
+  // One name cannot have the types of both the rune and the store, so use another name for the store.
+  for (const name of new Set(
+    Array.from(mixedStoreReferences, ({ identifier }) => identifier.name),
+  )) {
+    const newName = `${name}${ctx.generateUniqueId("store")}`;
+    ctx.renameIdentifiers(
+      Array.from(
+        mixedStoreReferences,
+        ({ identifier }) => identifier as ESTree.Identifier,
+      ).filter((identifier) => identifier.name === name),
+      newName,
+    );
+    maybeStoreRefNames.set(newName, name.slice(1));
   }
 
   if (maybeStoreRefNames.size) {
@@ -372,8 +396,7 @@ function analyzeStoreReferenceNames(
       return true;
     });
 
-    for (const nm of maybeStoreRefNames) {
-      const realName = nm.slice(1);
+    for (const [nm, realName] of maybeStoreRefNames) {
       ctx.appendVirtualScript(
         `declare let ${nm}: ${storeValueTypeName}<typeof ${realName}>;`,
       );
@@ -793,6 +816,8 @@ function* analyzeDollarDerivedScopes(
   svelteParseContext: SvelteParseContext,
   /** The rune names that are store subscriptions. */
   storeNames: ReadonlySet<string>,
+  /** The store references whose name is also used as a rune. */
+  mixedStoreReferences: ReadonlySet<eslint.Scope.Reference>,
   derivedHelperId: string,
   /** The code to look for JSDoc `@type` comments in. `null` to skip it. */
   jsDocCode: string | null,
@@ -801,7 +826,9 @@ function* analyzeDollarDerivedScopes(
   if (svelteParseContext.runes === false) return;
   const scopeManager = result.scopeManager;
   const derivedReferences = scopeManager.globalScope!.through.filter(
-    (reference) => reference.identifier.name === "$derived",
+    (reference) =>
+      reference.identifier.name === "$derived" &&
+      !mixedStoreReferences.has(reference as eslint.Scope.Reference),
   );
   if (!derivedReferences.length || storeNames.has("$derived")) {
     return;
