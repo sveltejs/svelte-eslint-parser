@@ -43,6 +43,7 @@ export function appendComponentDefaultExport(
   svelteParseContext: SvelteParseContext,
   instanceScriptRange: [number, number] | null,
   generics: InstanceGenerics | null,
+  forwardedEvents: ReadonlyMap<string, boolean>,
 ): void {
   if (hasDefaultExport(result.ast)) {
     return;
@@ -126,14 +127,10 @@ export function appendComponentDefaultExport(
   }
 
   // Stay permissive without `$$Events`/`$$Slots` so `on:` and slots don't get
-  // spurious errors. Events are `CustomEvent<any>`, as svelte2tsx gives a
-  // legacy component without `$$Events`. Without the hook, `ComponentEvents` of
-  // an imported component is `any`, and `buildEventHandlerType()` in
-  // `converts/attr.ts` falls back to the same type. `globalThis.` so a local
-  // `CustomEvent` type in the component does not take its place.
+  // spurious errors.
   const eventsType = hasNamedTypeDeclaration(instanceStatements, "$$Events")
     ? "$$Events"
-    : "{ [evt: string]: globalThis.CustomEvent<any> }";
+    : getDefaultEventsType(forwardedEvents);
   const slotsType = hasNamedTypeDeclaration(instanceStatements, "$$Slots")
     ? "$$Slots"
     : "{ [key: string]: any }";
@@ -228,6 +225,38 @@ export function appendComponentDefaultExport(
         node.declarations[0].id.name === nm,
     );
   }
+}
+
+/**
+ * The events of a component without `$$Events`: `CustomEvent<any>` for any name,
+ * as svelte2tsx gives. Without the hook, `ComponentEvents` of an imported
+ * component is `any`, and `buildEventHandlerType()` in `converts/attr.ts` falls
+ * back to the same type.
+ *
+ * The types are read from `typeof globalThis`, so that a local type with the
+ * same name does not take their place, and a project without the DOM types gets
+ * `any` instead of an error.
+ */
+function getDefaultEventsType(
+  forwardedEvents: ReadonlyMap<string, boolean>,
+): string {
+  const parts = [
+    "{ [evt: string]: typeof globalThis extends { CustomEvent: { prototype: infer E } } ? E : any }",
+  ];
+  if (forwardedEvents.size) {
+    // The component passes on the original event. As in svelte2tsx, its type is
+    // added to the one for any name.
+    const members = [...forwardedEvents].map(([name, native]) => {
+      const key = JSON.stringify(name);
+      const handler = JSON.stringify(`on${name}`);
+      // The `onerror` handler can also get a string.
+      return native && name !== "error"
+        ? `${key}: typeof globalThis extends { HTMLElement: { prototype: { ${handler}: infer H } } } ? H extends (e: infer E) => any ? E : never : any`
+        : `${key}: any`;
+    });
+    parts.push(`{ ${members.join("; ")} }`);
+  }
+  return parts.join(" & ");
 }
 
 /**

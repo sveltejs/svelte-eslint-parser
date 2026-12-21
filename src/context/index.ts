@@ -168,6 +168,9 @@ export class Context {
 
   public readonly slots = new Set<SvelteHTMLElement>();
 
+  /** The events forwarded by `on:name` without a handler. The value is `true` if only DOM elements forward it. */
+  public readonly forwardedEvents = new Map<string, boolean>();
+
   public readonly elements = new Map<
     SvelteElement,
     | SvAST.InlineComponent
