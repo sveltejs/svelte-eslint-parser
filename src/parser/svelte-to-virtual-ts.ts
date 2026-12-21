@@ -62,6 +62,7 @@ export function svelteToVirtualTypeScript(
       inner,
       {
         slots: ctx.slots,
+        forwardedEvents: ctx.forwardedEvents,
         svelteParseContext,
         instanceScriptRange: getInstanceScriptRange(template.svelteAst),
         instanceGenerics: ctx.instanceGenerics,

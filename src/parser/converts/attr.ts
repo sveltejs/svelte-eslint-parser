@@ -561,6 +561,17 @@ function convertEventHandlerDirective(
     parent,
     ...ctx.getConvertLocation(node),
   };
+  if (!node.expression) {
+    const element = parent.parent;
+    const isNative =
+      element.type === "SvelteElement" &&
+      (element.kind === "html" ||
+        ctx.elements.get(element)!.name === "svelte:element");
+    ctx.forwardedEvents.set(
+      node.name,
+      isNative && ctx.forwardedEvents.get(node.name) !== false,
+    );
+  }
   const typing = buildEventHandlerType(parent.parent, node.name, ctx);
   processDirective(node, directive, ctx, {
     processExpression: buildProcessExpressionForExpression(

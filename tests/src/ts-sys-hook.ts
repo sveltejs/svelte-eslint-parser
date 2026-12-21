@@ -134,10 +134,13 @@ function withoutHookWarnings<T>(body: () => T): T {
   return interceptHookWarnings(body).result;
 }
 
+const DEFAULT_EVENTS_TYPE =
+  "{ [evt: string]: typeof globalThis extends { CustomEvent: { prototype: infer E } } ? E : any }";
+
 /** Mirrors `componentTypeText` in the parser. */
 function expectedComponentTypeText(
   props: string,
-  events = "{ [evt: string]: globalThis.CustomEvent<any> }",
+  events = DEFAULT_EVENTS_TYPE,
   slots = "{ [key: string]: any }",
   exports: string | null = null,
 ): { value: string; type: string } {
@@ -168,7 +171,7 @@ function expectedComponentTypeText(
 function assertComponentExport(
   code: string,
   props: string,
-  events = "{ [evt: string]: globalThis.CustomEvent<any> }",
+  events = DEFAULT_EVENTS_TYPE,
   slots = "{ [key: string]: any }",
   exports: string | null = null,
 ): void {
@@ -1492,6 +1495,73 @@ void notAny; void detail;`,
       diagnostics.map((d) =>
         ts.flattenDiagnosticMessageText(d.messageText, " "),
       ),
+      [],
+    );
+  });
+
+  it("keeps the type of a forwarded DOM event", () => {
+    const diagnostics = typeCheckConsumer(
+      `<script lang="ts">
+  import Child from "./Child.svelte";
+  type KeyboardEvent = never;
+  export let value: string;
+</script>
+<input {value} on:keydown on:click on:my-event />
+<Child on:click on:done />`,
+      `type E = import("svelte").ComponentEvents<Foo>;
+type IsAny<T> = 0 extends 1 & T ? true : false;
+declare const keydown: E["keydown"];
+const key: string = keydown.key;
+const event: KeyboardEvent = keydown;
+const notAny: IsAny<E["keydown"]> = false;
+// A child component can forward its own event.
+const click: IsAny<E["click"]> = true;
+const done: IsAny<E["done"]> = true;
+const myEvent: IsAny<E["my-event"]> = true;
+const other: IsAny<E["other"]> = false;
+void key; void event; void notAny; void click; void done; void myEvent; void other;`,
+    );
+    assert.deepStrictEqual(
+      diagnostics.map((d) =>
+        ts.flattenDiagnosticMessageText(d.messageText, " "),
+      ),
+      [],
+    );
+  });
+
+  it("adds no type error in a project without the DOM types", () => {
+    const code = translate(
+      '<script lang="ts">export let value: string;</script><input {value} on:keydown />',
+    );
+    const events =
+      /SvelteComponent(?:Typed)?<.*?, (\{ \[evt.*?\}), \{ \[key: string\]: any \}>/u.exec(
+        code,
+      )![1];
+    const fileName = path.resolve("no-dom.ts");
+    const host = ts.createCompilerHost({});
+    const getSourceFile = host.getSourceFile.bind(host);
+    host.getSourceFile = (name, ...args) =>
+      name === fileName
+        ? ts.createSourceFile(
+            name,
+            `export type E = ${events}; export const e: E["keydown"] = 1;`,
+            ts.ScriptTarget.Latest,
+          )
+        : getSourceFile(name, ...args);
+    const program = ts.createProgram({
+      rootNames: [fileName],
+      options: {
+        strict: true,
+        lib: ["lib.es2022.d.ts"],
+        types: [],
+        noEmit: true,
+      },
+      host,
+    });
+    assert.deepStrictEqual(
+      ts
+        .getPreEmitDiagnostics(program)
+        .map((d) => ts.flattenDiagnosticMessageText(d.messageText, " ")),
       [],
     );
   });
