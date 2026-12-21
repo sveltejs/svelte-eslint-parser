@@ -6,11 +6,7 @@ import globals from "globals";
 
 export function getConfig(): Linter.Config {
   return {
-    plugins: {
-      "@typescript-eslint": {
-        rules: plugin.rules as any,
-      },
-    },
+    plugins: { "@typescript-eslint": plugin },
     languageOptions: {
       parser,
       parserOptions: generateParserOptions(),

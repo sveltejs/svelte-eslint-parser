@@ -201,6 +201,21 @@ describe("hasTypeInfo (Expression)", () => {
     assert.strictEqual(utils.hasTypeInfo(node), false);
   });
 
+  it("TSAsExpression", () => {
+    const node = parseExpression("({ f: (a) => a }) as Foo");
+    assert.strictEqual(utils.hasTypeInfo(node), true);
+  });
+
+  it("TSAsExpression (as const)", () => {
+    const node = parseExpression("({ a: 1 }) as const");
+    assert.strictEqual(utils.hasTypeInfo(node), true);
+  });
+
+  it("TSAsExpression (as const with untyped callback)", () => {
+    const node = parseExpression("({ f: (a) => a }) as const");
+    assert.strictEqual(utils.hasTypeInfo(node), false);
+  });
+
   it("issue #746", () => {
     const node = parseExpression("e => {e; let b: number;}");
     assert.strictEqual(utils.hasTypeInfo(node), false);

@@ -13,6 +13,7 @@
     params.onEnd({ id: 1 });
     return { duration: 100 };
   }
+  const actions = [tooltip];
   const list: Item[] = [{ id: 1 }];
 </script>
 
@@ -27,3 +28,4 @@
   </li>
 {/each}
 <p transition:fade={{ easing: (t) => t }}></p>
+<p use:actions[0]={{ onShow: (shown) => console.log(shown.id) }}></p>
