@@ -749,7 +749,8 @@ function* analyzeDollarDerivedScopes(
     if (
       node?.type === "CallExpression" &&
       node.callee === callee &&
-      node.arguments[0]?.type !== "SpreadElement"
+      node.arguments.length > 0 &&
+      node.arguments[0].type !== "SpreadElement"
     ) {
       yield {
         node,
@@ -1148,10 +1149,11 @@ function applyTransforms(
   let offset = 0;
   for (const transform of transforms) {
     const range = transform.node.range;
+    // Skip a transform inside the range of an applied one.
     if (offset <= range[0]) {
       transform.transform(ctx);
+      offset = range[1];
     }
-    offset = range[1];
   }
 }
 
