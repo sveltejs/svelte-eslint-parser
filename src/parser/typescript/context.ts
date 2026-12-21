@@ -48,6 +48,11 @@ export class VirtualTypeScriptContext {
     this.consumedIndex = index;
   }
 
+  /** Get the original code in the given range. */
+  public sliceOriginal(range: readonly [number, number]): string {
+    return this.originalCode.slice(...range);
+  }
+
   public appendVirtualScript(virtualFragment: string): void {
     const start = this.script.length;
     this.script += virtualFragment;
