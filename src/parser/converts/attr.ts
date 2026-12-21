@@ -37,6 +37,9 @@ import { svelteVersion } from "../svelte-version.js";
 import { hasTypeInfo } from "../../utils/index.js";
 import { getModifiers } from "../compat.js";
 
+const RE_DIRECTIVE_NAME_SEPARATOR = /\??\./u;
+const RE_IDENTIFIER_NAME = /^[\p{ID_Start}$_][\p{ID_Continue}$\u200c\u200d]*$/u;
+
 type LetDirective = Omit<Compiler.LetDirective, "expression"> & {
   expression: SvAST.LetDirective["expression"];
 };
@@ -864,17 +867,21 @@ function convertActionDirective(
  * Get the type of the parameter of `use:`, `transition:`, `in:`, `out:` and `animate:` from the
  * function the directive calls. Svelte passes it as the second argument, or as the third for
  * `animate:`, after the element and its `{ from, to }` rectangles. svelte2tsx types it the same way.
- * A type query cannot contain `?.`, so `use:a?.b` uses `typeof a.b`. TypeScript still resolves
- * the type when `a` may be `undefined`. `?.[` has no such form, so it gets no type.
+ * A type query can only name identifiers joined by `.`, so `use:a?.b` uses `typeof a.b`.
+ * TypeScript still resolves the type when `a` may be `undefined`. A name with any other part,
+ * such as `a[0].b` or `a?.[b]`, cannot be written as a type query, so it gets no type.
+ * The type is resolved in the component's scope, where a `Parameters` type declared in the
+ * component would shadow the built-in one, so it uses `globalThis.Parameters`.
  */
 function getDirectiveParameterTyping(
   name: string,
   parameterIndex: 1 | 2,
 ): string | null {
-  if (name.includes("?.[")) {
+  const segments = name.split(RE_DIRECTIVE_NAME_SEPARATOR);
+  if (!segments.every((segment) => RE_IDENTIFIER_NAME.test(segment))) {
     return null;
   }
-  return `Parameters<typeof ${name.replace(/\?\./gu, ".")}>[${parameterIndex}]`;
+  return `globalThis.Parameters<typeof ${segments.join(".")}>[${parameterIndex}]`;
 }
 
 /** Convert for Let Directive */
