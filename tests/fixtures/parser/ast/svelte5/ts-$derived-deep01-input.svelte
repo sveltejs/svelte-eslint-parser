@@ -6,6 +6,7 @@
 		b = $derived.deep({ a: this.a });
 	}
 	const foo = new Foo();
+	name = 'a';
 </script>
 
 <input bind:value={draft.name} />

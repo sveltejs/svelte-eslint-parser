@@ -38,11 +38,23 @@ export function getModuleFromRoot(
 export function getInstanceScriptRange(
   svelteAst: Compiler.Root | SvAST.AstLegacy,
 ): [number, number] | null {
-  const instance = getInstanceFromRoot(svelteAst);
-  if (!instance) {
+  return getScriptRange(getInstanceFromRoot(svelteAst));
+}
+
+/** Gets the range of the module script content, like `getInstanceScriptRange()`. */
+export function getModuleScriptRange(
+  svelteAst: Compiler.Root | SvAST.AstLegacy,
+): [number, number] | null {
+  return getScriptRange(getModuleFromRoot(svelteAst));
+}
+
+function getScriptRange(
+  script: { start: number; end: number } | null | undefined,
+): [number, number] | null {
+  if (!script) {
     return null;
   }
-  const content = (instance as { content?: { start?: number; end?: number } })
+  const content = (script as { content?: { start?: number; end?: number } })
     .content;
   if (
     content &&
@@ -51,8 +63,9 @@ export function getInstanceScriptRange(
   ) {
     return [content.start, content.end];
   }
-  return [instance.start, instance.end];
+  return [script.start, script.end];
 }
+
 export function getOptionsFromRoot(
   svelteAst: Compiler.Root | SvAST.AstLegacy,
 ): Compiler.SvelteOptionsRaw | null {
