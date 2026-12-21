@@ -19,10 +19,11 @@ import {
   getCompanionToRefresh,
   getOwnTranslationToRefresh,
   primeTranslationCache,
-  rememberServedCompanion,
+  PROJECT_SERVICES,
   reloadCompanionInProjectServices,
   usesOwnTranslationParser,
 } from "../../ts-sys-hook.js";
+import { getParserForLang } from "../resolve-parser.js";
 import { getJavaScriptParserOptions } from "./javascript.js";
 
 const RE_DRIVE_LETTER = /^[A-Za-z]:/u;
@@ -130,15 +131,16 @@ function refreshCompanion(
     parserOptions.projectService != null ||
     parserOptions.EXPERIMENTAL_useProjectService != null
   ) {
-    const companion = getCompanionToRefresh(filePath);
-    if (companion) {
-      reloadCompanionInProjectServices(companion.filePath);
-      rememberServedCompanion(filePath, companion.code);
-    }
+    const companion = getCompanionToRefresh(filePath, PROJECT_SERVICES);
+    if (companion) reloadCompanionInProjectServices(companion.filePath);
     return;
   }
   if (parserOptions.project == null) return;
-  const companion = getCompanionToRefresh(filePath);
+  // Each script parser can be another typescript-eslint, with its own programs.
+  const companion = getCompanionToRefresh(
+    filePath,
+    getParserForLang("ts", parserOptions.parser),
+  );
   if (!companion) return;
   // Parsing the companion path makes typescript-eslint fire the companion's
   // file watcher in every program that holds it, as it does for a linted file.
@@ -172,11 +174,6 @@ function refreshCompanion(
     rememberProgram(result);
   } catch {
     // The refresh is best effort. Linting the component itself has succeeded.
-  } finally {
-    // typescript-eslint fires the companion's watchers before it looks for a
-    // program, so they are told even when the parse throws. Retrying the same
-    // code would only redo that work on every parse.
-    rememberServedCompanion(filePath, companion.code);
   }
 }
 
@@ -188,7 +185,10 @@ function refreshOwnTranslation(
   filePath: string,
   parserOptions: NormalizedParserOptions,
 ): void {
-  const translationPath = getOwnTranslationToRefresh(filePath);
+  const translationPath = getOwnTranslationToRefresh(
+    filePath,
+    getParserForLang("ts", parserOptions.parser),
+  );
   if (translationPath === null) return;
   // It tells TypeScript that the parsed file and the one parsed before have
   // changed. So this parse makes the next one read the component again.

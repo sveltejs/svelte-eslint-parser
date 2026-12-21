@@ -6,6 +6,7 @@ import type { NormalizedParserOptions } from "./parser/parser-options.js";
 import { normalizeParserOptions } from "./parser/parser-options.js";
 import { getParserForLang } from "./parser/resolve-parser.js";
 import { svelteToVirtualTypeScript } from "./parser/svelte-to-virtual-ts.js";
+import { compilerVersion } from "./parser/svelte-version.js";
 import { loadModuleCopies, loadNewestModule } from "./utils/cjs-module.js";
 
 /**
@@ -24,11 +25,14 @@ const ENV_FLAG = "SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK";
 
 interface TranslationEntry {
   mtimeMs: number;
+  // Set when the component was parsed, not only read by TypeScript. This also
+  // keeps an unsaved buffer, so it is used whatever the current options are.
+  primed: boolean;
+  // The Svelte version of the copy that was asked first for the translation.
+  svelte: string;
   // `null` means "no virtual translation at this mtime" — a negative cache
   // so unsupported `.svelte` files don't pay a full Svelte parse on every read.
   virtualCode: string | null;
-  // Translated with fallback options before the first `.svelte` parse.
-  provisional: boolean;
 }
 
 interface TsLike {
@@ -79,31 +83,111 @@ const OWN_TRANSLATION_FALLBACKS = [".ts", ".d.ts", ".tsx"] as const;
 type SubpathTarget =
   string | SubpathTarget[] | { [condition: string]: SubpathTarget };
 
-const translations = new Map<string, TranslationEntry>();
-// `.svelte` paths whose companion TypeScript has read, with every code it got
-// since the last refresh. Programs and project services read at different
-// times, so they can hold different codes. Only those companions can be stale,
-// and only when some reader may not hold the current code, so only those need
-// a refresh after a parse. Keys come from `fileKey`.
-const servedCompanions = new Map<string, Set<string>>();
-// The `.svelte` sources `OWN_TRANSLATION_PARSER` has read. Keys come from `fileKey`.
-const ownTranslationSources = new Map<string, string>();
-const patchedSysObjects = new WeakSet();
-const patchedProjectServicePrototypes = new WeakSet();
-// Project services typescript-eslint has used, seen through `openClientFile`.
-const projectServices = new Set<ProjectServiceLike>();
-let activeParserOptions: NormalizedParserOptions | null = null;
-let fallbackParserOptions: NormalizedParserOptions | null | undefined =
-  undefined;
-let installed = false;
+/** A copy of this package. Each can use another Svelte compiler and reach other packages. */
+interface ParserCopy {
+  svelte: string;
+  translate: typeof svelteToVirtualTypeScript;
+  /** The options of its latest parse. */
+  activeParserOptions: NormalizedParserOptions | null;
+  /** The options for a translation that is requested before its first parse. */
+  getFallbackParserOptions: () => NormalizedParserOptions | null;
+}
+
+/**
+ * The code TypeScript has read for a component. Programs and project services
+ * read at different times, so they can hold different codes. Each new code is a
+ * new revision, and a reader is stale until it is refreshed to the last one.
+ */
+interface ServedCode {
+  code: string;
+  revision: number;
+  /** The revision that each reader was refreshed to. A reader is a script parser or `PROJECT_SERVICES`. */
+  refreshed: Map<unknown, number>;
+}
+
+interface HookState {
+  // The most recently parsing copy first, then the most recently loaded one.
+  copies: ParserCopy[];
+  translations: Map<string, TranslationEntry>;
+  // `.svelte` paths whose companion TypeScript has read. Only those companions
+  // need a refresh after a parse. Keys come from `fileKey`.
+  servedCompanions: Map<string, ServedCode>;
+  // The `.svelte` sources `OWN_TRANSLATION_PARSER` has read.
+  ownTranslationSources: Map<string, ServedCode>;
+  patchedSysObjects: WeakSet<object>;
+  patchedProjectServicePrototypes: WeakSet<object>;
+  // Project services typescript-eslint has used, seen through `openClientFile`.
+  projectServices: Set<ProjectServiceLike>;
+  installed: boolean;
+  parserOptionsInspected: boolean;
+  patchAppliedCount: number;
+  primeStoredCount: number;
+  svelteReadFileCount: number;
+  // The collision warning sits in a hot resolution path, so it fires at most
+  // once per process rather than once per file.
+  companionConflictWarned: boolean;
+  // `useCaseSensitiveFileNames` of the first patched `ts.sys`.
+  tsCaseSensitiveFileNames: boolean | undefined;
+}
+
+// A process can load several copies of this package, e.g. one nested under a
+// plugin. They share one `ts.sys`, so they share the hook: the first copy
+// patches it, and the others find it patched. Its caches are shared too, so
+// what one copy parses is what the patched `ts.sys` serves, and a companion it
+// serves is one the parsing copy refreshes. Bump the version when the state
+// changes shape, so copies with different shapes keep apart.
+const HOOK_STATE_KEY = Symbol.for("svelte-eslint-parser.ts-sys-hook.v1");
+const state: HookState = ((globalThis as Record<symbol, HookState | undefined>)[
+  HOOK_STATE_KEY
+] ??= {
+  copies: [],
+  translations: new Map(),
+  servedCompanions: new Map(),
+  ownTranslationSources: new Map(),
+  patchedSysObjects: new WeakSet(),
+  patchedProjectServicePrototypes: new WeakSet(),
+  projectServices: new Set(),
+  installed: false,
+  parserOptionsInspected: false,
+  patchAppliedCount: 0,
+  primeStoredCount: 0,
+  svelteReadFileCount: 0,
+  companionConflictWarned: false,
+  tsCaseSensitiveFileNames: undefined,
+});
+const {
+  translations,
+  servedCompanions,
+  ownTranslationSources,
+  patchedSysObjects,
+  patchedProjectServicePrototypes,
+  projectServices,
+} = state;
+
+/** The reader for every project service. They are all refreshed together. */
+export const PROJECT_SERVICES = "projectServices";
+
+let fallbackParserOptions: NormalizedParserOptions | null | undefined,
+  caseSensitiveFileSystem: boolean | undefined;
+const thisCopy: ParserCopy = {
+  svelte: compilerVersion,
+  translate: svelteToVirtualTypeScript,
+  activeParserOptions: null,
+  getFallbackParserOptions,
+};
+// Whether this copy has run `installTsSysHook`.
+let installedHere = false;
+// Each copy scans again at its first parse, because the config that loads it
+// can also load another TypeScript.
 let needsParseTimeRescan = false;
-let parserOptionsInspected = false;
-let patchAppliedCount = 0;
-let primeStoredCount = 0;
-let svelteReadFileCount = 0;
-// The collision warning sits in a hot resolution path, so it fires at most once
-// per process rather than once per file.
-let companionConflictWarned = false;
+
+/** Put this copy first. It then translates what TypeScript reads. */
+function useThisCopyFirst(): void {
+  if (state.copies[0] === thisCopy) return;
+  const index = state.copies.indexOf(thisCopy);
+  if (index >= 0) state.copies.splice(index, 1);
+  state.copies.unshift(thisCopy);
+}
 
 function warn(msg: string): void {
   process.stderr.write(`[svelte-eslint-parser:ts-sys-hook] WARNING: ${msg}\n`);
@@ -111,18 +195,22 @@ function warn(msg: string): void {
 
 /** Called from `parseForESLint` so translation has the user's parser config. */
 export function rememberParserOptions(options: NormalizedParserOptions): void {
-  const hadOptions = activeParserOptions !== null;
-  activeParserOptions = options;
+  const previous = thisCopy.activeParserOptions;
+  thisCopy.activeParserOptions = options;
+  useThisCopyFirst();
 
-  // Drop fallback translations so they are redone with the real options.
-  if (!hadOptions) {
+  // Redo the translations that the other options gave. With the same script
+  // parser, only a component that failed can differ, and it fails again.
+  if (previous === null || previous.parser !== options.parser) {
     for (const [key, entry] of translations) {
-      if (entry.provisional) translations.delete(key);
+      if (!entry.primed && (previous === null || entry.virtualCode === null)) {
+        translations.delete(key);
+      }
     }
   }
 
-  if (installed && !parserOptionsInspected) {
-    parserOptionsInspected = true;
+  if (state.installed && !state.parserOptionsInspected) {
+    state.parserOptionsInspected = true;
     inspectParserOptions(options);
   }
 
@@ -167,7 +255,7 @@ export function primeTranslationCache(
   filePath: string,
   virtualCode: string,
 ): void {
-  if (!installed) return;
+  if (!state.installed) return;
   // Always keep the latest parse, even an unsaved buffer: refreshed companions
   // and later `ts.sys` reads then see what was linted last, as typescript-eslint
   // does for a linted `.ts` file.
@@ -176,9 +264,10 @@ export function primeTranslationCache(
   translations.set(fileKey(filePath), {
     mtimeMs,
     virtualCode,
-    provisional: false,
+    primed: true,
+    svelte: thisCopy.svelte,
   });
-  primeStoredCount++;
+  state.primeStoredCount++;
 }
 
 function statMtimeMs(filePath: string): number | null {
@@ -358,17 +447,15 @@ function mapTargetLeaves(
   return mapped;
 }
 
-let caseSensitiveFileSystem: boolean | undefined,
-  // `useCaseSensitiveFileNames` of the first patched `ts.sys`.
-  tsCaseSensitiveFileNames: boolean | undefined;
-
 /**
  * What typescript-eslint uses to key paths: the patched `ts.sys`'s
  * `useCaseSensitiveFileNames`. Before any `ts.sys` is patched, the same check
  * TypeScript does, on this file instead of `typescript.js`.
  */
 function isFileSystemCaseSensitive(): boolean {
-  if (tsCaseSensitiveFileNames !== undefined) return tsCaseSensitiveFileNames;
+  if (state.tsCaseSensitiveFileNames !== undefined) {
+    return state.tsCaseSensitiveFileNames;
+  }
   if (caseSensitiveFileSystem !== undefined) return caseSensitiveFileSystem;
   if (process.platform === "win32") return (caseSensitiveFileSystem = false);
   const file = fileURLToPath(import.meta.url);
@@ -390,9 +477,43 @@ function fileKey(filePath: string): string {
   return isFileSystemCaseSensitive() ? resolved : resolved.toLowerCase();
 }
 
+/** Record the code that TypeScript reads for a component. */
+function recordServedCode(
+  map: Map<string, ServedCode>,
+  key: string,
+  code: string,
+): void {
+  const served = map.get(key);
+  if (!served) {
+    map.set(key, { code, revision: 0, refreshed: new Map() });
+  } else if (served.code !== code) {
+    served.code = code;
+    served.revision++;
+  }
+}
+
+/**
+ * Whether `reader` may hold another code than `code`. If so, the caller must
+ * refresh it. It is not asked to do so again for the same code.
+ */
+function startRefresh(
+  map: Map<string, ServedCode>,
+  key: string,
+  code: string,
+  reader: unknown,
+): boolean {
+  recordServedCode(map, key, code);
+  const { revision, refreshed } = map.get(key)!;
+  // Every reader already has this code, as in a CLI run. A refresh would
+  // only make typescript-eslint update its programs for nothing.
+  if (revision === 0 || refreshed.get(reader) === revision) return false;
+  refreshed.set(reader, revision);
+  return true;
+}
+
 /**
  * The companion TypeScript has read for `sveltePath`, with its current virtual
- * code, or `null` when nothing needs a refresh.
+ * code, or `null` when `reader` needs no refresh.
  *
  * typescript-eslint only tells TypeScript about changes to the file being
  * linted. Linting `X.svelte` updates `X.svelte` in the program, but importers
@@ -402,26 +523,18 @@ function fileKey(filePath: string): string {
  */
 export function getCompanionToRefresh(
   sveltePath: string,
+  reader: unknown,
 ): { filePath: string; code: string } | null {
-  if (!installed) return null;
+  if (!state.installed) return null;
   const key = fileKey(sveltePath);
-  const served = servedCompanions.get(key);
-  if (!served) return null;
+  if (!servedCompanions.has(key)) return null;
   const companionPath = `${sveltePath}.ts`;
   if (realFileExists(companionPath)) return null;
   const code = translateOnDemand(sveltePath);
-  // Every reader already has this code, as in a CLI run. A refresh would
-  // only make typescript-eslint update its programs for nothing.
-  if (code === null || (served.size === 1 && served.has(code))) return null;
+  if (code === null || !startRefresh(servedCompanions, key, code, reader)) {
+    return null;
+  }
   return { filePath: companionPath, code };
-}
-
-/** Record that a refresh gave `code` for the companion of `sveltePath` to every reader. */
-export function rememberServedCompanion(
-  sveltePath: string,
-  code: string,
-): void {
-  servedCompanions.set(fileKey(sveltePath), new Set([code]));
 }
 
 /**
@@ -431,15 +544,20 @@ export function rememberServedCompanion(
  * That parser only tells TypeScript about changes to the linted `X.svelte`,
  * while importers resolve to its separate `X.svelte.tsx`.
  */
-export function getOwnTranslationToRefresh(sveltePath: string): string | null {
-  if (!installed) return null;
+export function getOwnTranslationToRefresh(
+  sveltePath: string,
+  reader: unknown,
+): string | null {
+  if (!state.installed) return null;
   const key = fileKey(sveltePath);
-  const source = ownTranslationSources.get(key);
-  if (source === undefined) return null;
-  const current = readUtf8(sveltePath);
-  if (current === null || current === source) return null;
-  // Do not retry the same source on every parse.
-  ownTranslationSources.set(key, current);
+  if (!ownTranslationSources.has(key)) return null;
+  const source = readUtf8(sveltePath);
+  if (
+    source === null ||
+    !startRefresh(ownTranslationSources, key, source, reader)
+  ) {
+    return null;
+  }
   return `${sveltePath}.tsx`;
 }
 
@@ -468,9 +586,9 @@ function warnCompanionConflict(
   companionPath: string,
   sveltePath: string,
 ): void {
-  if (companionConflictWarned) return;
+  if (state.companionConflictWarned) return;
   if (!realFileExists(sveltePath)) return;
-  companionConflictWarned = true;
+  state.companionConflictWarned = true;
   warn(
     `${sveltePath} and ${companionPath} both exist. TypeScript resolves ` +
       `imports of '${path.basename(sveltePath)}' to the module, so component ` +
@@ -507,30 +625,38 @@ function getFallbackParserOptions(): NormalizedParserOptions | null {
 }
 
 function translateOnDemand(filePath: string): string | null {
-  const parserOptions = activeParserOptions ?? getFallbackParserOptions();
-  if (!parserOptions) return null;
-  const provisional = activeParserOptions === null;
+  // Before `installTsSysHook`, only this copy uses the state.
+  const copies = state.copies.length ? state.copies : [thisCopy];
 
   const mtimeMs = statMtimeMs(filePath);
   if (mtimeMs === null) return null;
 
   const key = fileKey(filePath);
+  const { svelte } = copies[0];
   const cached = translations.get(key);
-  if (cached && cached.mtimeMs === mtimeMs) return cached.virtualCode;
-
-  const svelteSource = readUtf8(filePath);
-  if (svelteSource === null) {
-    translations.set(key, { mtimeMs, virtualCode: null, provisional });
-    return null;
+  if (
+    cached?.mtimeMs === mtimeMs &&
+    // Another Svelte compiler can give another translation.
+    (cached.primed || cached.svelte === svelte)
+  ) {
+    return cached.virtualCode;
   }
 
-  const virtualCode = svelteToVirtualTypeScript(
-    filePath,
-    svelteSource,
-    parserOptions,
-  );
+  const svelteSource = readUtf8(filePath);
+  let virtualCode: string | null = null;
+  if (svelteSource !== null) {
+    // A copy can have options for JavaScript only, an older Svelte compiler, or
+    // no TypeScript parser. Another one may still translate the component.
+    for (const copy of copies) {
+      const parserOptions =
+        copy.activeParserOptions ?? copy.getFallbackParserOptions();
+      if (!parserOptions) continue;
+      virtualCode = copy.translate(filePath, svelteSource, parserOptions);
+      if (virtualCode !== null) break;
+    }
+  }
   // Store the outcome — including `null` — to negative-cache failed translations.
-  translations.set(key, { mtimeMs, virtualCode, provisional });
+  translations.set(key, { mtimeMs, virtualCode, primed: false, svelte });
   return virtualCode;
 }
 
@@ -664,9 +790,9 @@ function patchTsSys(sys: TsLike["sys"]): void {
   if (patchedSysObjects.has(sys)) return;
   patchedSysObjects.add(sys);
   if (typeof sys.useCaseSensitiveFileNames === "boolean") {
-    tsCaseSensitiveFileNames ??= sys.useCaseSensitiveFileNames;
+    state.tsCaseSensitiveFileNames ??= sys.useCaseSensitiveFileNames;
   }
-  patchAppliedCount++;
+  state.patchAppliedCount++;
 
   const originalReadFile = sys.readFile.bind(sys);
   sys.readFile = (filePath: string, encoding?: string) => {
@@ -676,11 +802,12 @@ function patchTsSys(sys: TsLike["sys"]): void {
       if (filePath.endsWith(".svelte")) {
         // Also counted when left to `OWN_TRANSLATION_PARSER`: TypeScript does
         // reach the hook, which is what the exit-time check asks.
-        svelteReadFileCount++;
+        state.svelteReadFileCount++;
         if (isCalledByOwnTranslationParser()) {
           const text = originalReadFile(filePath, encoding);
-          if (text !== undefined)
-            ownTranslationSources.set(fileKey(filePath), text);
+          if (text !== undefined) {
+            recordServedCode(ownTranslationSources, fileKey(filePath), text);
+          }
           return text;
         }
         const virtual = translateOnDemand(filePath);
@@ -688,11 +815,12 @@ function patchTsSys(sys: TsLike["sys"]): void {
       } else if (filePath.endsWith(SVELTE_COMPANION_SUFFIX)) {
         const virtual = getServedCompanion(filePath);
         if (virtual !== null) {
-          svelteReadFileCount++;
-          const key = fileKey(filePath.slice(0, -".ts".length));
-          const served = servedCompanions.get(key);
-          if (served) served.add(virtual);
-          else servedCompanions.set(key, new Set([virtual]));
+          state.svelteReadFileCount++;
+          recordServedCode(
+            servedCompanions,
+            fileKey(filePath.slice(0, -".ts".length)),
+            virtual,
+          );
           return virtual;
         }
       } else if (path.basename(filePath) === "package.json") {
@@ -821,29 +949,39 @@ function patchAllLoadedTypeScripts(): void {
 
 /** Idempotent. No-op unless `SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK=1`. */
 export function installTsSysHook(): void {
-  if (installed) return;
+  if (installedHere) return;
   // eslint-disable-next-line no-process-env -- intentional opt-in gate
   if (process.env[ENV_FLAG] !== "1") return;
 
+  installedHere = true;
+
+  // This copy can reach a TypeScript that another copy does not.
   loadAndPatchTypeScripts();
   patchAllLoadedTypeScripts();
-  installed = true;
   // Arm a one-shot rescan; see `rememberParserOptions`.
   needsParseTimeRescan = true;
+  useThisCopyFirst();
+  // This copy may translate a component that the others could not.
+  for (const [key, entry] of translations) {
+    if (!entry.primed && entry.virtualCode === null) translations.delete(key);
+  }
+  // Another copy has installed the rest.
+  if (state.installed) return;
+  state.installed = true;
 
   // End-of-run check: if .svelte files were linted but the patched readFile
   // was never hit for any of them, the hook silently did nothing.
   process.on("exit", () => {
-    if (primeStoredCount > 0 && svelteReadFileCount === 0) {
+    if (state.primeStoredCount > 0 && state.svelteReadFileCount === 0) {
       warn(
         "ts.sys.readFile was never called for a .svelte path even though " +
-          `${primeStoredCount} .svelte file(s) were parsed. Likely causes: ` +
+          `${state.primeStoredCount} .svelte file(s) were parsed. Likely causes: ` +
           "parserOptions.extraFileExtensions missing '.svelte', " +
           "typescript-eslint not running type-aware lint, " +
           "or the TS instance it uses was not in CJS require.cache " +
           "(e.g. ESM-loaded).",
       );
-    } else if (patchAppliedCount === 0) {
+    } else if (state.patchAppliedCount === 0) {
       warn(
         "no `typescript.js` was found in CJS require.cache, so nothing was " +
           "patched. The TS instance used by typescript-eslint may be " +
@@ -865,11 +1003,12 @@ export function _resetTranslationCacheForTesting(): void {
   servedCompanions.clear();
   ownTranslationSources.clear();
   projectServices.clear();
-  activeParserOptions = null;
+  for (const copy of state.copies) copy.activeParserOptions = null;
+  thisCopy.activeParserOptions = null;
   fallbackParserOptions = undefined;
   needsParseTimeRescan = false;
   // Re-arm the once-per-process warning so tests don't depend on suite order.
-  companionConflictWarned = false;
+  state.companionConflictWarned = false;
 }
 
 /** Test seam: patch a caller-supplied `sys` instead of the require.cache ones. */

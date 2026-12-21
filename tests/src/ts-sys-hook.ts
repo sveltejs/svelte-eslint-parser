@@ -3,9 +3,9 @@ import assert from "assert";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { pathToFileURL } from "url";
 import { createRequire } from "module";
 import { spawnSync } from "child_process";
+import { pathToFileURL } from "url";
 import ts from "typescript";
 import { parseForESLint } from "../../src/index.js";
 import { normalizeParserOptions } from "../../src/parser/parser-options.js";
@@ -3870,6 +3870,163 @@ describe("loadModuleCopies", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// e.g. one nested under a plugin. They share one `ts.sys`.
+describe("several copies of this package", () => {
+  let dir: string, copyRoot: string;
+  beforeEach(() => {
+    dir = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "ts-sys-hook-copies-")),
+    );
+    copyRoot = path.join(dir, "plugin");
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins -- Works in Node.js 18 too, where it is experimental.
+    fs.cpSync(path.resolve("src"), path.join(copyRoot, "src"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(copyRoot, "package.json"),
+      JSON.stringify({ type: "module" }),
+    );
+    // So the copy resolves the same dependencies.
+    fs.symlinkSync(
+      path.resolve("node_modules"),
+      path.join(copyRoot, "node_modules"),
+      "dir",
+    );
+    fs.writeFileSync(
+      path.join(dir, "Foo.svelte"),
+      '<script lang="ts">export let count: number;</script>',
+    );
+  });
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** Replace the code of a file in the plugin's copy. */
+  function editCopy(file: string, from: string, to: string) {
+    const filePath = path.join(copyRoot, "src", file);
+    const code = fs.readFileSync(filePath, "utf8");
+    assert.ok(code.includes(from));
+    fs.writeFileSync(filePath, code.replace(from, to));
+  }
+
+  /** Run `body` with the plugin's copy (`plugin`) loaded before this one (`app`). */
+  function runCopies(body: string) {
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx/esm",
+        "--input-type=module",
+        "-e",
+        `
+        import assert from "node:assert/strict";
+        import fs from "node:fs";
+        import path from "node:path";
+        import { createRequire } from "node:module";
+        import * as tsParser from "@typescript-eslint/parser";
+        const plugin = await import(${JSON.stringify(pathToFileURL(path.join(copyRoot, "src/index.ts")).href)});
+        const app = await import(${JSON.stringify(new URL("../../src/index.ts", import.meta.url).href)});
+        const dir = ${JSON.stringify(dir)};
+        const ts = createRequire(import.meta.url)("typescript");
+        const foo = path.join(dir, "Foo.svelte");
+        const component = (type) => '<script lang="ts">export let count: ' + type + ";</script>";
+        const options = { filePath: foo, parser: tsParser, extraFileExtensions: [".svelte"] };
+        ${body}
+      `,
+      ],
+      {
+        encoding: "utf8",
+        timeout: 30000,
+        env: {
+          // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
+          ...process.env,
+          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+        },
+      },
+    );
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+  }
+
+  it("serves what any copy parsed", () => {
+    runCopies(`
+        for (const [copy, type] of [[plugin, "string"], [app, "boolean"], [plugin, "bigint"]]) {
+          copy.parseForESLint(component(type), options);
+          assert.match(ts.sys.readFile(foo + ".ts"), new RegExp("count: " + type));
+        }
+    `);
+  });
+
+  it("refreshes the programs that another copy did not refresh", () => {
+    runCopies(`
+        const code = 'import Foo from "./Foo.svelte"; export { Foo };';
+        fs.writeFileSync(path.join(dir, "consumer.ts"), code);
+        fs.writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "ESNext", moduleResolution: "Bundler" }, include: ["*.svelte", "*.ts"] }));
+        const base = { ...options, tsconfigRootDir: dir, disallowAutomaticSingleRunInference: true };
+        const project = { ...base, project: "./tsconfig.json" };
+        const read = () => tsParser.parseForESLint(code, { ...project, filePath: path.join(dir, "consumer.ts") })
+          .services.program.getSourceFile(foo + ".ts").text.match(/count: \\w+/)[0];
+        app.parseForESLint(component("number"), project);
+        assert.equal(read(), "count: number");
+        plugin.parseForESLint(component("string"), { ...base, projectService: true });
+        app.parseForESLint(component("string"), project);
+        assert.equal(read(), "count: string");
+    `);
+  });
+
+  it("patches a TypeScript that is loaded between the first parses of two copies", () => {
+    const lib = path.join(dir, "config/node_modules/typescript/lib");
+    fs.mkdirSync(lib, { recursive: true });
+    fs.writeFileSync(
+      path.join(lib, "typescript.js"),
+      `const fs = require("fs");
+module.exports = { sys: {
+  readFile: (p) => fs.existsSync(p) ? fs.readFileSync(p, "utf8") : undefined,
+  fileExists: (p) => fs.existsSync(p),
+} };`,
+    );
+    runCopies(`
+        plugin.parseForESLint(component("number"), options);
+        const other = createRequire(import.meta.url)(${JSON.stringify(path.join(lib, "typescript.js"))});
+        assert.equal(other.sys.fileExists(foo + ".ts"), false);
+        app.parseForESLint(component("number"), options);
+        assert.equal(other.sys.fileExists(foo + ".ts"), true);
+    `);
+  });
+
+  it("translates with the copy that parses, not the first one", () => {
+    // As an older Svelte compiler that cannot parse the component.
+    editCopy(
+      "parser/svelte-to-virtual-ts.ts",
+      "): string | null {",
+      "): string | null {\n  if (filePath) return null;",
+    );
+    runCopies(`
+        app.parseForESLint("<p></p>", { ...options, filePath: path.join(dir, "Page.svelte") });
+        assert.equal(ts.sys.fileExists(foo + ".ts"), true);
+    `);
+  });
+
+  it("does not keep a failure from a copy with options for JavaScript only", () => {
+    runCopies(`
+        plugin.parseForESLint("<p>Hello</p>", { filePath: path.join(dir, "Page.svelte") });
+        assert.equal(ts.sys.fileExists(foo + ".ts"), true);
+        app.parseForESLint(component("number"), { ...options, filePath: path.join(dir, "Parent.svelte") });
+        assert.equal(ts.sys.fileExists(foo + ".ts"), true);
+    `);
+  });
+
+  it("uses the TypeScript parser that only a later copy reaches", () => {
+    editCopy(
+      "ts-sys-hook.ts",
+      "if (fallbackParserOptions !== undefined) return fallbackParserOptions;",
+      "if (fallbackParserOptions === undefined) return null;",
+    );
+    runCopies(`
+        assert.equal(ts.sys.fileExists(foo + ".ts"), true);
+    `);
   });
 });
 
