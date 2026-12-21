@@ -133,7 +133,10 @@ function isInType(node: ESTree.Node): boolean {
  * such as `$state` when the component declares `state`.
  * This follows the synthetic store bindings in `analyze_component` of `svelte/compiler`.
  */
-function isStoreSubscription(name: string, topScope: Scope.Scope): boolean {
+export function isStoreSubscription(
+  name: string,
+  topScope: Scope.Scope,
+): boolean {
   // Svelte removes the types, so a type does not declare the name.
   const def = topScope.set
     .get(name.slice(1))
@@ -175,7 +178,7 @@ function isRuneCall(node: ESTree.Node | null | undefined): boolean {
 }
 
 /** Skips the TypeScript nodes around the expression, because Svelte removes them. */
-function skipTypes(node: any): any {
+export function skipTypes(node: any): any {
   let expression = node;
   while (expression && tsNodesWithExpression.has(expression.type)) {
     expression = expression.expression;

@@ -189,6 +189,49 @@ consume(read(result));
         );
       }
     });
+    if (svelteVersion.gte(5)) {
+      for (const file of ["Component.svelte", "state.svelte.js"]) {
+        it(`keeps a JSDoc cast in $derived with ${projectMode}, ${file}`, () => {
+          const code = `
+const a = $derived(/** @type {const} */ ([1, "two"]));
+const b = $derived.deep(/** @type {const} */ ([1, "two"]));
+`;
+          const result = parseForESLint(
+            file.endsWith(".js") ? code : `<script>${code}</script>`,
+            {
+              parser: tsParser,
+              filePath: path.join(directory, file),
+              tsconfigRootDir: directory,
+              extraFileExtensions: [".svelte"],
+              [projectMode]:
+                projectMode === "project" ? "./tsconfig.json" : true,
+            },
+          );
+          const checker = result.services.program.getTypeChecker();
+          const types: string[] = [];
+          traverseNodes(result.ast, {
+            visitorKeys: result.visitorKeys,
+            enterNode(node) {
+              if (node.type !== "VariableDeclarator") return;
+              types.push(
+                checker.typeToString(
+                  checker.getTypeAtLocation(
+                    result.services.esTreeNodeToTSNodeMap.get(node.id),
+                  ),
+                ),
+              );
+            },
+            leaveNode() {
+              // noop
+            },
+          });
+          assert.deepStrictEqual(types, [
+            'readonly [1, "two"]',
+            'readonly [1, "two"]',
+          ]);
+        });
+      }
+    }
     for (const lang of [undefined, "js", "javascript", "svelte.js"]) {
       it(`preserves JSDoc and rune types with ${projectMode}, lang=${lang}`, () => {
         const isScript = lang === "svelte.js";

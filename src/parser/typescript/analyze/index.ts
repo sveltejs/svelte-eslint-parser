@@ -23,7 +23,12 @@ import type { SvelteAttribute, SvelteHTMLElement } from "../../../ast/index.js";
 import type { NormalizedParserOptions } from "../../parser-options.js";
 import { setParent } from "../set-parent.js";
 import { getGlobalsForSvelte, globalsForRunes } from "../../globals.js";
-import type { SvelteParseContext } from "../../svelte-parse-context.js";
+import {
+  isStoreSubscription,
+  skipTypes,
+  type SvelteParseContext,
+} from "../../svelte-parse-context.js";
+import { traverseNodes } from "../../../traverse.js";
 import { withoutProjectParserOptions } from "../../parser-options.js";
 import {
   appendComponentDefaultExport,
@@ -44,7 +49,8 @@ export type AnalyzeTypeScriptContext = {
 
 type TransformInfo = {
   node: TSESTree.Node;
-  transform: (ctx: VirtualTypeScriptContext) => void;
+  /** `nested` has the transforms inside the range of `node`. They are skipped unless this applies them. */
+  transform: (ctx: VirtualTypeScriptContext, nested: TransformInfo[]) => void;
 };
 
 type SvelteTypeScriptCode = {
@@ -109,7 +115,13 @@ export function analyzeTypeScriptInSvelte(
 
   ctx._beforeResult = result;
 
-  analyzeStoreReferenceNames(result, context.svelteParseContext, ctx);
+  const storeNames = getStoresNamedLikeRunes(result);
+  analyzeStoreReferenceNames(
+    result,
+    context.svelteParseContext,
+    storeNames,
+    ctx,
+  );
 
   analyzeDollarDollarVariables(
     result,
@@ -118,7 +130,7 @@ export function analyzeTypeScriptInSvelte(
     context.slots,
   );
 
-  analyzeRuneVariables(result, ctx, context.svelteParseContext);
+  analyzeRuneVariables(result, ctx, context.svelteParseContext, storeNames);
 
   const legacyPropsTransformers = analyzeLegacyProps(
     result,
@@ -146,6 +158,7 @@ export function analyzeTypeScriptInSvelte(
   for (const transform of analyzeDollarDerivedScopes(
     result,
     context.svelteParseContext,
+    storeNames,
   )) {
     // Only `$derived(...)` in `<script>` is transformed. A declaration tag in
     // the template only lives while its enclosing blocks are rendered, so its
@@ -234,14 +247,16 @@ export function analyzeTypeScript(
 
   ctx._beforeResult = result;
 
-  analyzeRuneVariables(result, ctx, svelteParseContext);
+  // A `.svelte.js` or `.svelte.ts` module does not have store subscriptions.
+  const storeNames = new Set<string>();
+  analyzeRuneVariables(result, ctx, svelteParseContext, storeNames);
 
   if (!attrs.lang || attrs.lang === "js" || attrs.lang === "javascript") {
     ctx.appendVirtualScript("\n");
   }
 
   applyTransforms(
-    [...analyzeDollarDerivedScopes(result, svelteParseContext)],
+    [...analyzeDollarDerivedScopes(result, svelteParseContext, storeNames)],
     ctx,
   );
 
@@ -263,12 +278,27 @@ function hasExportDeclaration(ast: TSESParseForESLintResult["ast"]): boolean {
 }
 
 /**
+ * Get the rune names that are store subscriptions in the component, such as `$derived` when it declares a `derived` store.
+ */
+function getStoresNamedLikeRunes(
+  result: TSESParseForESLintResult,
+): ReadonlySet<string> {
+  const programScope = getProgramScope(
+    result.scopeManager as eslint.Scope.ScopeManager,
+  );
+  return new Set(
+    globalsForRunes.filter((name) => isStoreSubscription(name, programScope)),
+  );
+}
+
+/**
  * Analyze the store reference names.
  * Insert type definitions code to provide correct type information for variables that begin with `$`.
  */
 function analyzeStoreReferenceNames(
   result: TSESParseForESLintResult,
   svelteParseContext: SvelteParseContext,
+  storeNames: ReadonlySet<string>,
   ctx: VirtualTypeScriptContext,
 ) {
   const globals = getGlobalsForSvelte(svelteParseContext);
@@ -283,7 +313,8 @@ function analyzeStoreReferenceNames(
       // Begin with `$`.
       reference.identifier.name.startsWith("$") &&
       // Ignore globals
-      !globals.includes(reference.identifier.name as never) &&
+      (!globals.includes(reference.identifier.name as never) ||
+        storeNames.has(reference.identifier.name)) &&
       // Ignore if it is already defined.
       !programScope.set.has(reference.identifier.name)
     ) {
@@ -501,6 +532,8 @@ function analyzeRuneVariables(
   result: TSESParseForESLintResult,
   ctx: VirtualTypeScriptContext,
   svelteParseContext: SvelteParseContext,
+  /** The rune names that are store subscriptions. */
+  storeNames: ReadonlySet<string>,
 ) {
   // No processing is needed if the user is determined not to be in Runes mode.
   if (svelteParseContext.runes === false) {
@@ -511,7 +544,8 @@ function analyzeRuneVariables(
     if (
       !scopeManager.globalScope!.through.some(
         (reference) => reference.identifier.name === globalName,
-      )
+      ) ||
+      storeNames.has(globalName)
     ) {
       continue;
     }
@@ -731,6 +765,8 @@ function* analyzeReactiveScopes(
 function* analyzeDollarDerivedScopes(
   result: TSESParseForESLintResult,
   svelteParseContext: SvelteParseContext,
+  /** The rune names that are store subscriptions. */
+  storeNames: ReadonlySet<string>,
 ): Iterable<TransformInfo> {
   // No processing is needed if the user is determined not to be in Runes mode.
   if (svelteParseContext.runes === false) return;
@@ -738,40 +774,122 @@ function* analyzeDollarDerivedScopes(
   const derivedReferences = scopeManager.globalScope!.through.filter(
     (reference) => reference.identifier.name === "$derived",
   );
-  if (!derivedReferences.length) {
+  if (!derivedReferences.length || storeNames.has("$derived")) {
     return;
   }
   setParent(result);
   for (const ref of derivedReferences) {
-    const derived = ref.identifier;
-    const callee = isDerivedCallee(derived.parent) ? derived.parent : derived;
+    // Find the call through `$derived.deep`, `$derived.deep!`, etc.
+    let callee: TSESTree.Node = ref.identifier;
+    while (callee.parent && isDerivedCallee(callee.parent)) {
+      callee = callee.parent;
+    }
     const node = callee.parent;
     if (
-      node?.type === "CallExpression" &&
-      node.callee === callee &&
-      node.arguments.length > 0 &&
-      node.arguments[0].type !== "SpreadElement"
+      node?.type !== "CallExpression" ||
+      node.callee !== callee ||
+      node.arguments.length === 0 ||
+      node.arguments[0].type === "SpreadElement"
     ) {
-      yield {
-        node,
-        transform: (ctx) => transformForDollarDerived(node, ctx),
-      };
+      continue;
     }
+    const { hasAwait, hasFunctionBinding } = analyzeDerivedArgument(
+      node.arguments[0],
+      result,
+    );
+    // `super`, `arguments` and `new.target` do not work in the function that wraps the argument.
+    if (hasFunctionBinding) continue;
+    yield {
+      node,
+      transform: (ctx, nested) =>
+        transformForDollarDerived(
+          node,
+          hasAwait,
+          result.ast.tokens,
+          nested,
+          ctx,
+        ),
+    };
   }
 }
 
-/** Checks whether the given node is `$derived` or `$derived.deep`. */
-function isDerivedCallee(node: TSESTree.Node): boolean {
-  if (node.type === "MemberExpression") {
+/** Checks what the argument of `$derived(...)` takes from the function around it. */
+function analyzeDerivedArgument(
+  argument: TSESTree.Expression,
+  result: TSESParseForESLintResult,
+): {
+  /** Has an `await` that is not in an inner function. */
+  hasAwait: boolean;
+  /** Has `super`, `arguments` or `new.target` of the function around it. */
+  hasFunctionBinding: boolean;
+} {
+  let hasAwait = false;
+  let hasFunctionBinding = false;
+  let functionDepth = 0;
+  let bindingDepth = 0;
+  traverseNodes(argument, {
+    visitorKeys: result.visitorKeys,
+    enterNode(node, parent) {
+      if (isFunctionBoundary(node)) functionDepth++;
+      if (isBindingBoundary(node)) bindingDepth++;
+      if (node.type === "AwaitExpression") {
+        hasAwait ||= functionDepth === 0;
+      } else if (
+        node.type === "Super" ||
+        (node.type === "MetaProperty" && node.meta.name === "new") ||
+        (node.type === "Identifier" &&
+          node.name === "arguments" &&
+          !isPropertyName(node, parent))
+      ) {
+        hasFunctionBinding ||= bindingDepth === 0;
+      }
+    },
+    leaveNode(node) {
+      if (isFunctionBoundary(node)) functionDepth--;
+      if (isBindingBoundary(node)) bindingDepth--;
+    },
+  });
+  return { hasAwait, hasFunctionBinding };
+
+  /** Checks whether the node has its own `super`, `arguments` and `new.target`. */
+  function isBindingBoundary(node: { type: string }) {
     return (
-      !node.computed &&
-      node.property.type === "Identifier" &&
-      node.property.name === "deep" &&
-      node.object.type === "Identifier" &&
-      node.object.name === "$derived"
+      node.type === "FunctionExpression" ||
+      node.type === "FunctionDeclaration" ||
+      node.type === "ClassBody"
     );
   }
-  return node.type === "Identifier" && node.name === "$derived";
+
+  /** Checks whether an `await` in the node does not belong to the outside. */
+  function isFunctionBoundary(node: { type: string }) {
+    return isBindingBoundary(node) || node.type === "ArrowFunctionExpression";
+  }
+
+  /** Checks whether the identifier is a name such as `a` in `o.a` and `{ a: 1 }`. */
+  function isPropertyName(node: TSESTree.Node, parent: TSESTree.Node | null) {
+    return (
+      (parent?.type === "MemberExpression" &&
+        parent.property === node &&
+        !parent.computed) ||
+      (parent?.type === "Property" &&
+        parent.key === node &&
+        !parent.computed &&
+        !parent.shorthand)
+    );
+  }
+}
+
+/** Checks whether the given node is `$derived` or `$derived.deep`, with or without types such as `$derived.deep!`. */
+function isDerivedCallee(node: TSESTree.Node): boolean {
+  const callee: TSESTree.Node = skipTypes(node);
+  const rune: TSESTree.Node =
+    callee.type === "MemberExpression" &&
+    !callee.computed &&
+    callee.property.type === "Identifier" &&
+    callee.property.name === "deep"
+      ? skipTypes(callee.object)
+      : callee;
+  return rune.type === "Identifier" && rune.name === "$derived";
 }
 
 /**
@@ -1146,14 +1264,17 @@ function applyTransforms(
       a.node.range[1] - b.node.range[1],
   );
 
-  let offset = 0;
-  for (const transform of transforms) {
-    const range = transform.node.range;
-    // Skip a transform inside the range of an applied one.
-    if (offset <= range[0]) {
-      transform.transform(ctx);
-      offset = range[1];
+  let index = 0;
+  while (index < transforms.length) {
+    const transform = transforms[index++];
+    const nested: TransformInfo[] = [];
+    while (
+      index < transforms.length &&
+      transforms[index].node.range[0] < transform.node.range[1]
+    ) {
+      nested.push(transforms[index++]);
     }
+    transform.transform(ctx, nested);
   }
 }
 
@@ -1417,47 +1538,68 @@ function transformForReactiveStatement(
 }
 
 /**
- * Transform for `$derived(expr)` (and `$derived.deep(expr)`) to `$derived((()=>{ type This = typeof this;  return fn(); function fn (this: This) { return expr } })())`
+ * Transform for `$derived(expr)` (and `$derived.deep(expr)`) to `$derived((()=>{ type This = typeof this;  return fn(); function fn (this: This) { return (expr) } })())`
+ *
+ * - With `await` in `expr`, `fn` is an async function and its result is awaited.
+ * - With `$derived<T>(expr)`, `fn` returns `T`, so that `expr` keeps its contextual type.
  */
 function transformForDollarDerived(
   derivedCall: TSESTree.CallExpression,
+  hasAwait: boolean,
+  tokens: TSESTree.Token[],
+  nested: TransformInfo[],
   ctx: VirtualTypeScriptContext,
 ) {
   const functionId = ctx.generateUniqueId("$derivedArgument");
   const thisTypeId = ctx.generateUniqueId("$This");
-  const expression = derivedCall.arguments[0];
-  ctx.appendOriginal(expression.range[0]);
-  ctx.appendVirtualScript(
-    `(()=>{type ${thisTypeId} = typeof this; return ${functionId}();function ${functionId}(this: ${thisTypeId}){return `,
-  );
-  ctx.appendOriginal(expression.range[1]);
-  ctx.appendVirtualScript(`}})()`);
+  const typeArgument = derivedCall.typeArguments?.params[0];
+  const returnTypeId = typeArgument && ctx.generateUniqueId("$DerivedType");
+  const [start, end] = getDerivedArgumentRange(derivedCall, tokens);
 
+  const returnTypeAlias = returnTypeId
+    ? `type ${returnTypeId} = ${ctx.sliceOriginal(typeArgument.range)}; `
+    : "";
+  const returnType = returnTypeId
+    ? hasAwait
+      ? `: Promise<${returnTypeId}>`
+      : `: ${returnTypeId}`
+    : "";
+  ctx.appendOriginal(start);
+  ctx.appendVirtualScript(
+    `${hasAwait ? "await " : ""}(()=>{type ${thisTypeId} = typeof this; ${returnTypeAlias}return ${functionId}();${hasAwait ? "async " : ""}function ${functionId}(this: ${thisTypeId})${returnType}{return (`,
+  );
+
+  // Add this before the nested ones, because the outer call is restored first.
   ctx.restoreContext.addRestoreExpressionProcess<TSESTree.CallExpression>({
     target: "CallExpression" as TSESTree.AST_NODE_TYPES.CallExpression,
     restore: (node, result) => {
       if (!isDerivedCallee(node.callee)) {
         return false;
       }
-      const arg = node.arguments[0];
+      const arg =
+        hasAwait && node.arguments[0]?.type === "AwaitExpression"
+          ? node.arguments[0].argument
+          : node.arguments[0];
       if (
         !arg ||
         arg.type !== "CallExpression" ||
         arg.arguments.length !== 0 ||
         arg.callee.type !== "ArrowFunctionExpression" ||
         arg.callee.body.type !== "BlockStatement" ||
-        arg.callee.body.body.length !== 3
+        arg.callee.body.body.length !== (returnTypeId ? 4 : 3)
       ) {
         return false;
       }
-      const thisTypeNode = arg.callee.body.body[0];
+      const statements = arg.callee.body.body;
+      const thisTypeNode = statements[0];
       if (
         thisTypeNode.type !== "TSTypeAliasDeclaration" ||
         thisTypeNode.id.name !== thisTypeId
       ) {
         return false;
       }
-      const returnNode = arg.callee.body.body[1];
+      const returnTypeNode = returnTypeId ? statements[1] : null;
+      const returnNode = statements[statements.length - 2];
       if (
         returnNode.type !== "ReturnStatement" ||
         returnNode.argument?.type !== "CallExpression" ||
@@ -1467,7 +1609,7 @@ function transformForDollarDerived(
         return false;
       }
 
-      const fnNode = arg.callee.body.body[2];
+      const fnNode = statements[statements.length - 1];
       if (
         fnNode.type !== "FunctionDeclaration" ||
         fnNode.id.name !== functionId ||
@@ -1490,6 +1632,14 @@ function transformForDollarDerived(
       expr.parent = node;
 
       const scopeManager = result.scopeManager as eslint.Scope.ScopeManager;
+      for (const typeNode of [fnNode.returnType, returnTypeNode]) {
+        if (typeNode) {
+          removeAllScopeAndVariableAndReference(typeNode, {
+            visitorKeys: result.visitorKeys,
+            scopeManager,
+          });
+        }
+      }
       const fnScope = scopeManager.acquire(fnNode as ESTree.Node)!;
       removeIdentifierVariable(fnNode.params[0], fnScope);
       removeIdentifierReference(
@@ -1504,6 +1654,38 @@ function transformForDollarDerived(
       return true;
     },
   });
+
+  applyTransforms(
+    nested.filter(({ node }) => start <= node.range[0] && node.range[1] <= end),
+    ctx,
+  );
+  ctx.appendOriginal(end);
+  ctx.appendVirtualScript(`)}})()`);
+}
+
+/**
+ * Get the range of the first argument with the parentheses and the comments before it,
+ * so that a JSDoc cast such as `/** @type {const} *\/ ([1])` stays with its expression.
+ */
+function getDerivedArgumentRange(
+  derivedCall: TSESTree.CallExpression,
+  tokens: TSESTree.Token[],
+): [number, number] {
+  const argument = derivedCall.arguments[0];
+  let before = tokens.findIndex((t) => t.range[0] >= argument.range[0]) - 1;
+  let after = tokens.findIndex((t) => t.range[0] >= argument.range[1]);
+  let end = argument.range[1];
+  while (
+    tokens[before].value === "(" &&
+    tokens[after].value === ")" &&
+    // The last `)` belongs to the call.
+    tokens[after].range[1] < derivedCall.range[1]
+  ) {
+    end = tokens[after].range[1];
+    before--;
+    after++;
+  }
+  return [tokens[before].range[1], end];
 }
 
 /** Remove function scope and marge child scopes to upper scope */
