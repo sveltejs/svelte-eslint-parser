@@ -3,6 +3,7 @@ import assert from "assert";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { pathToFileURL } from "url";
 import { createRequire } from "module";
 import { spawnSync } from "child_process";
 import ts from "typescript";
@@ -3704,91 +3705,168 @@ describe("typescript-eslint-parser-for-extra-files with the hook", () => {
 });
 
 describe("TypeScript copies", () => {
-  // A fake `typescript` package whose `sys` reads the real disk.
-  function writeFakeTypeScript(dir: string, version: string) {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(
-      path.join(dir, "package.json"),
-      JSON.stringify({ name: "typescript", version, main: "typescript.js" }),
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "ts-sys-hook-copies-")),
     );
-    fs.writeFileSync(
-      path.join(dir, "typescript.js"),
-      `const fs = require("fs");
+    write("Foo.svelte", '<script lang="ts">export let count: number;</script>');
+  });
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function write(name: string, text: string) {
+    const filePath = path.join(dir, name);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, text);
+  }
+
+  function writePackage(pkgDir: string, name: string, version = "8.0.0") {
+    write(`${pkgDir}/package.json`, JSON.stringify({ name, version }));
+  }
+
+  /** Write a fake `typescript` package whose `sys` reads the real disk. */
+  function writeFakeTypeScript(pkgDir: string, version: string) {
+    const code = `const fs = require("fs");
 module.exports = { version: ${JSON.stringify(version)}, sys: {
   readFile: (p) => fs.existsSync(p) ? fs.readFileSync(p, "utf8") : undefined,
   fileExists: (p) => fs.existsSync(p),
-} };`,
+} };`;
+    write(
+      `${pkgDir}/package.json`,
+      JSON.stringify({
+        name: "typescript",
+        version,
+        main: "lib/typescript.js",
+      }),
     );
+    write(`${pkgDir}/lib/typescript.js`, code);
+    // Before TypeScript 5.3, this entry point has its own `sys`.
+    write(`${pkgDir}/lib/tsserverlibrary.js`, code);
+  }
+
+  /** Whether `module`, required from `from`, sees the companion after the hook is installed in `cwd`. */
+  function seesCompanion(
+    module: string,
+    from: string,
+    { cwd = ".", before = "" } = {},
+  ): string {
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(createRequire(import.meta.url).resolve("tsx/esm")).href,
+        "--input-type=module",
+        "-e",
+        `
+        import { createRequire } from "node:module";
+        ${before}
+        await import(${JSON.stringify(new URL("../../src/index.ts", import.meta.url).href)});
+        const ts = createRequire(${JSON.stringify(path.join(dir, from, "x.js"))})(${JSON.stringify(module)});
+        console.log(ts.version, ts.sys.fileExists(${JSON.stringify(path.join(dir, "Foo.svelte.ts"))}));
+      `,
+      ],
+      {
+        cwd: path.join(dir, cwd),
+        encoding: "utf8",
+        timeout: 30000,
+        env: {
+          // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
+          ...process.env,
+          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+        },
+      },
+    );
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+    return child.stdout.trim();
   }
 
   // The cwd reaches a newer copy than the one typescript-eslint loads. A copy
   // patched only at the first `.svelte` parse misses the `.ts` files parsed
   // before it, and a project service copies `ts.sys` when it is created.
   it("patches the copy typescript-eslint uses at import, not only the newest one", () => {
+    const parser = "node_modules/@typescript-eslint/parser";
+    const estree = `${parser}/node_modules/@typescript-eslint/typescript-estree`;
+    writeFakeTypeScript("node_modules/typescript", "99.0.0");
+    writePackage(parser, "@typescript-eslint/parser");
+    writePackage(estree, "@typescript-eslint/typescript-estree");
+    writeFakeTypeScript(`${estree}/node_modules/typescript`, "1.0.0");
+    assert.strictEqual(seesCompanion("typescript", estree), "1.0.0 true");
+  });
+
+  it("patches the tsserver entry point the project service uses", () => {
+    const estree = "node_modules/@typescript-eslint/typescript-estree";
+    const service = `${estree}/node_modules/@typescript-eslint/project-service`;
+    writePackage(estree, "@typescript-eslint/typescript-estree");
+    writePackage(service, "@typescript-eslint/project-service");
+    writeFakeTypeScript(`${service}/node_modules/typescript`, "5.2.0");
+    assert.strictEqual(
+      seesCompanion("typescript/lib/tsserverlibrary", service),
+      "5.2.0 true",
+    );
+  });
+
+  it("patches a linked copy whose folder has another name", () => {
+    writeFakeTypeScript("typescript-1.0.0", "1.0.0");
+    fs.mkdirSync(path.join(dir, "node_modules"));
+    fs.symlinkSync(
+      path.join(dir, "typescript-1.0.0"),
+      path.join(dir, "node_modules/typescript"),
+      "junction",
+    );
+    assert.strictEqual(seesCompanion("typescript", "."), "1.0.0 true");
+  });
+
+  it("patches the copy that only the running linter reaches", () => {
+    writeFakeTypeScript("app/node_modules/typescript", "2.0.0");
+    writePackage("tools/node_modules/eslint", "eslint", "9.0.0");
+    write("tools/node_modules/eslint/lib/linter/linter.js", "");
+    writeFakeTypeScript("tools/node_modules/typescript", "1.0.0");
+    assert.strictEqual(
+      seesCompanion("typescript", "tools", {
+        cwd: "app",
+        before: `createRequire(import.meta.url)(${JSON.stringify(path.join(dir, "tools/node_modules/eslint/lib/linter/linter.js"))});`,
+      }),
+      "1.0.0 true",
+    );
+  });
+});
+
+describe("loadModuleCopies", () => {
+  it("finds a package that only one of its users reaches", () => {
     const dir = fs.realpathSync(
-      fs.mkdtempSync(path.join(os.tmpdir(), "ts-sys-hook-copies-")),
+      fs.mkdtempSync(path.join(os.tmpdir(), "load-module-copies-")),
     );
     try {
-      writeFakeTypeScript(path.join(dir, "node_modules/typescript"), "99.0.0");
-      const parserDir = path.join(
-        dir,
-        "node_modules/@typescript-eslint/parser",
-      );
-      fs.mkdirSync(parserDir, { recursive: true });
+      const user = path.join(dir, "node_modules/some-user");
+      const dependency = path.join(user, "node_modules/some-parser");
+      fs.mkdirSync(dependency, { recursive: true });
+      fs.writeFileSync(path.join(user, "package.json"), "{}");
+      fs.writeFileSync(path.join(dependency, "package.json"), "{}");
       fs.writeFileSync(
-        path.join(parserDir, "package.json"),
-        JSON.stringify({ name: "@typescript-eslint/parser", version: "8.0.0" }),
+        path.join(dependency, "index.js"),
+        "module.exports = 'found';",
       );
-      const estreeDir = path.join(
-        parserDir,
-        "node_modules/@typescript-eslint/typescript-estree",
-      );
-      fs.mkdirSync(estreeDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(estreeDir, "package.json"),
-        JSON.stringify({
-          name: "@typescript-eslint/typescript-estree",
-          version: "8.0.0",
-        }),
-      );
-      writeFakeTypeScript(
-        path.join(estreeDir, "node_modules/typescript"),
-        "1.0.0",
-      );
-      fs.writeFileSync(
-        path.join(dir, "Foo.svelte"),
-        '<script lang="ts">export let count: number;</script>',
-      );
-      const script = `
-        import { createRequire } from "node:module";
-        import path from "node:path";
-        await import(${JSON.stringify(new URL("../../src/index.ts", import.meta.url).href)});
-        const require = createRequire(path.join(${JSON.stringify(estreeDir)}, "x.js"));
-        const ts = require("typescript");
-        console.log(ts.version, ts.sys.fileExists(path.join(${JSON.stringify(dir)}, "Foo.svelte.ts")));
-      `;
       const child = spawnSync(
         process.execPath,
         [
           "--import",
-          createRequire(import.meta.url).resolve("tsx/esm"),
+          pathToFileURL(createRequire(import.meta.url).resolve("tsx/esm")).href,
           "--input-type=module",
           "-e",
-          script,
+          `
+          const { loadModuleCopies } = await import(${JSON.stringify(new URL("../../src/utils/cjs-module.ts", import.meta.url).href)});
+          console.log(JSON.stringify([
+            loadModuleCopies("some-parser", []),
+            loadModuleCopies("some-parser", ["some-user"]),
+            loadModuleCopies("some-parser", ["some-user"], "some-user"),
+          ]));
+        `,
         ],
-        {
-          cwd: dir,
-          encoding: "utf8",
-          timeout: 30000,
-          env: {
-            // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
-            ...process.env,
-            SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
-          },
-        },
+        { cwd: dir, encoding: "utf8", timeout: 30000 },
       );
-      assert.strictEqual(child.status, 0, child.stdout + child.stderr);
-      assert.strictEqual(child.stdout.trim(), "1.0.0 true", child.stderr);
+      assert.strictEqual(child.stdout.trim(), '[[],["found"],["found"]]');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

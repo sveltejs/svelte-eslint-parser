@@ -48,9 +48,15 @@ export function loadNewestModule<T>(module: string): T {
  * reach, directly or through one of `users`. A user can be a package that
  * depends on another user, e.g. `typescript-eslint` on `@typescript-eslint/parser`.
  * Each copy is loaded once. A copy that fails to load is left out.
+ * With `onlyFrom`, load only the copies that this user reaches.
  */
-export function loadModuleCopies<T>(module: string, users: string[]): T[] {
+export function loadModuleCopies<T>(
+  module: string,
+  users: string[],
+  onlyFrom?: string,
+): T[] {
   const requires: NodeJS.Require[] = [];
+  const requiresOfOnlyFrom: NodeJS.Require[] = [];
   const seenRequires = new Set<string>();
 
   function addRequire(key: string, create: () => NodeJS.Require | null) {
@@ -72,13 +78,17 @@ export function loadModuleCopies<T>(module: string, users: string[]): T[] {
       } catch {
         continue;
       }
-      addRequire(pkgPath, () => createRequire(pkgPath));
+      addRequire(pkgPath, () => {
+        const require = createRequire(pkgPath);
+        if (user === onlyFrom) requiresOfOnlyFrom.push(require);
+        return require;
+      });
     }
   }
 
   const copies: T[] = [];
   const seenCopies = new Set<string>();
-  for (const require of requires) {
+  for (const require of onlyFrom == null ? requires : requiresOfOnlyFrom) {
     try {
       const resolved = require.resolve(module);
       if (seenCopies.has(resolved)) continue;
@@ -103,7 +113,9 @@ function getRequireFromLinter(): NodeJS.Require | null {
     );
     if (linterPathFromRequire) {
       try {
-        cachedRequires.fromLinter = createRequire(linterPathFromRequire);
+        return (cachedRequires.fromLinter = createRequire(
+          linterPathFromRequire,
+        ));
       } catch {
         // ignore
       }
