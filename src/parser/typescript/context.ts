@@ -18,6 +18,9 @@ export class VirtualTypeScriptContext {
   /** The virtual text to insert at offsets of the original code, in order. */
   private readonly insertions: { offset: number; text: string }[] = [];
 
+  /** The number of the insertions that are already processed. */
+  private insertedCount = 0;
+
   private readonly unique = new UniqueIdGenerator();
 
   public _beforeResult: TSESParseForESLintResult | null = null;
@@ -40,8 +43,11 @@ export class VirtualTypeScriptContext {
   }
 
   public appendOriginal(index: number): void {
-    while (this.insertions.length && this.insertions[0].offset <= index) {
-      const { offset, text } = this.insertions.shift()!;
+    while (
+      this.insertedCount < this.insertions.length &&
+      this.insertions[this.insertedCount].offset <= index
+    ) {
+      const { offset, text } = this.insertions[this.insertedCount++];
       // Skip the insertions in code that was skipped.
       if (offset <= this.consumedIndex) continue;
       this.appendOriginalCode(offset);
@@ -70,21 +76,35 @@ export class VirtualTypeScriptContext {
 
   /**
    * Use another name for the given identifiers in the virtual code.
-   * The original name is restored after parsing.
+   * Call this before any of them is appended. The original name is restored after parsing.
    */
   public renameIdentifiers(
-    identifiers: { name: string; range?: [number, number] }[],
+    identifiers: { range: [number, number]; shorthand: boolean }[],
+    originalName: string,
+    /** It must start with the original name. */
     newName: string,
   ): void {
-    for (const { name, range } of identifiers) {
+    this.restoreContext.addRenamedIdentifier(newName, originalName);
+    for (const { range, shorthand } of identifiers) {
       this.insertions.push({
-        offset: range![1],
-        // The new name starts with the original name.
-        text: newName.slice(name.length),
+        offset: range[1],
+        // Keep the key of a shorthand property. e.g. `{ $state }` to `{ $state: $state2 }`
+        text: shorthand ? `: ${newName}` : newName.slice(originalName.length),
       });
-      this.restoreContext.addRenamedIdentifier(newName, name);
     }
     this.insertions.sort((a, b) => a.offset - b.offset);
+  }
+
+  /** Get the original code in the given range, with the names used in the virtual code. */
+  public getRenamedText(start: number, end: number): string {
+    let text = "";
+    let index = start;
+    for (const insertion of this.insertions) {
+      if (insertion.offset <= start || end < insertion.offset) continue;
+      text += this.originalCode.slice(index, insertion.offset) + insertion.text;
+      index = insertion.offset;
+    }
+    return text + this.originalCode.slice(index, end);
   }
 
   public generateUniqueId(base: string): string {

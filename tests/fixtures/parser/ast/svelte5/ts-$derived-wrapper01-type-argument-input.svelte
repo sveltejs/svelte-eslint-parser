@@ -12,6 +12,10 @@
 	let rows = $state([1]);
 	let j = $derived.deep<{ fn: Fn }[]>(rows.map((n) => ({ fn: (i) => i.length + n })));
 	let k = $derived.deep<() => Fn>(() => (i) => i.length);
+	type Formatter = (this: Date) => string;
+	let l = ($derived<Formatter>)(function () {
+		return this.toISOString();
+	});
 	class B {
 		x: { fn: Fn };
 		y: { fn: Fn } = $derived({ fn: (i) => i.length });
@@ -24,4 +28,4 @@
 	}
 </script>
 
-{a.fn('')} {b.fn('')} {new A().c} {d.fn('')} {e('')} {f.fn('')} {g.name} {h.name} {j[0].fn('')} {k()('')} {new B().x.fn('')}
+{a.fn('')} {b.fn('')} {new A().c} {d.fn('')} {e('')} {f.fn('')} {g.name} {h.name} {j[0].fn('')} {k()('')} {l.call(new Date())} {new B().x.fn('')}

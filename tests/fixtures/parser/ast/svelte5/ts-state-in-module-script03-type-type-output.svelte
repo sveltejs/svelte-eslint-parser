@@ -1,5 +1,8 @@
 <script module lang="ts">
-	export type T = typeof $state; // T: { deep: (n: number) => Promise<number>; }, $state: { deep: (n: number) => Promise<number>; }
+	export type T = typeof $state; // T: typeof $state, $state: typeof $state
+	export function init(make: T) { // init: (make: typeof $state) => number, make: typeof $state
+		return make(1); // make(1): 1
+	}
 </script>
 
 <script lang="ts">

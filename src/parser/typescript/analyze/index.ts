@@ -236,7 +236,7 @@ export function analyzeTypeScriptInSvelte(
   // Emitted last so it lands as a standalone top-level statement.
   appendComponentDefaultExport(
     result,
-    code.script + code.render + code.rootScope,
+    (start, end) => ctx.getRenamedText(start, end),
     ctx,
     context.svelteParseContext,
     context.instanceScriptRange ?? null,
@@ -357,10 +357,13 @@ function analyzeStoreReferenceNames(
   )) {
     const newName = `${name}${ctx.generateUniqueId("store")}`;
     ctx.renameIdentifiers(
-      Array.from(
-        mixedStoreReferences,
-        ({ identifier }) => identifier as ESTree.Identifier,
-      ).filter((identifier) => identifier.name === name),
+      Array.from(mixedStoreReferences, ({ identifier }) => identifier)
+        .filter((identifier) => identifier.name === name)
+        .map((identifier) => ({
+          range: identifier.range!,
+          shorthand: isShorthandValue(identifier as TSESTree.Identifier),
+        })),
+      name,
       newName,
     );
     maybeStoreRefNames.set(newName, name.slice(1));
@@ -425,6 +428,16 @@ function analyzeStoreReferenceNames(
       });
     }
   }
+}
+
+/** Checks whether the identifier is the value of a shorthand property. e.g. `{ a }` and `{ a = 1 }` */
+function isShorthandValue(identifier: TSESTree.Identifier): boolean {
+  const value =
+    identifier.parent.type === "AssignmentPattern" &&
+    identifier.parent.left === identifier
+      ? identifier.parent
+      : identifier;
+  return value.parent.type === "Property" && value.parent.shorthand;
 }
 
 /**
@@ -911,9 +924,12 @@ function getDerivedWrapper(
       node.type === "FunctionDeclaration" ||
       node.type === "ArrowFunctionExpression"
     ) {
-      hasUntypedCallback ||= node.params.some(
-        (param) => !("typeAnnotation" in param && param.typeAnnotation),
-      );
+      hasUntypedCallback ||=
+        node.params.some(
+          (param) => !("typeAnnotation" in param && param.typeAnnotation),
+        ) ||
+        // e.g. `function () { return this.a }`
+        (node.type === "FunctionExpression" && !hasThisParameter(node));
       if (node.type === "ArrowFunctionExpression") inArrow = true;
       else inFunction = true;
     } else if (
@@ -944,6 +960,12 @@ function getDerivedWrapper(
         !(parent.type === "Property" && parent.shorthand))
     );
   }
+}
+
+/** Checks whether the function has a `this` parameter. e.g. `function (this: Date) {}` */
+function hasThisParameter(node: TSESTree.FunctionExpression): boolean {
+  const param = node.params[0];
+  return param?.type === "Identifier" && param.name === "this";
 }
 
 /** Checks whether the types around the given `$derived(...)` call can give a type to its argument. */

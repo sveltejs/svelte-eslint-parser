@@ -237,6 +237,35 @@ function restoreStatements(
   }
 }
 
+/** Restore `{ $state: $state2 }` and `{ $state: $state2 = 1 }` to the shorthand property */
+function restoreShorthand(
+  node: TSESTree.Property,
+  renamedIdentifiers: ReadonlyMap<string, string>,
+) {
+  const { key, value } = node;
+  const target = value.type === "AssignmentPattern" ? value.left : value;
+  if (
+    key.type !== "Identifier" ||
+    target.type !== "Identifier" ||
+    renamedIdentifiers.get(target.name) !== key.name ||
+    // The value is only in the virtual code.
+    target.range[0] !== target.range[1]
+  ) {
+    return;
+  }
+  node.shorthand = true;
+  for (const restored of new Set([target, value])) {
+    restored.range = [
+      key.range[0],
+      restored === target ? key.range[1] : restored.range[1],
+    ];
+    restored.loc = {
+      start: { ...key.loc.start },
+      end: { ...(restored === target ? key.loc.end : restored.loc.end) },
+    };
+  }
+}
+
 /** Restore the names of the renamed identifiers */
 function restoreIdentifierNames(
   result: TSESParseForESLintResult,
@@ -246,7 +275,9 @@ function restoreIdentifierNames(
   traverseNodes(result.ast, {
     visitorKeys: result.visitorKeys,
     enterNode(node) {
-      if (node.type === "Identifier") {
+      if (node.type === "Property") {
+        restoreShorthand(node, renamedIdentifiers);
+      } else if (node.type === "Identifier") {
         node.name = renamedIdentifiers.get(node.name) ?? node.name;
       }
     },
