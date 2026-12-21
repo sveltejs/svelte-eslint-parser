@@ -1,5 +1,8 @@
 <script module lang="ts">
 	export type T = typeof $state;
+	export function init(make: T) {
+		return make(1);
+	}
 </script>
 
 <script lang="ts">

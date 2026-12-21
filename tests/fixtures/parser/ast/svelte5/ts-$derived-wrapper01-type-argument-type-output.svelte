@@ -12,6 +12,10 @@
 	let rows = $state([1]); // rows: number[], $state([1]): number[]
 	let j = $derived.deep<{ fn: Fn }[]>(rows.map((n) => ({ fn: (i) => i.length + n }))); // j: { fn: Fn; }[], $derived.deep<{ fn: Fn }[]>(rows.map((n) => ({ fn: (i) => i.length + n }))): { fn: Fn; }[]
 	let k = $derived.deep<() => Fn>(() => (i) => i.length); // k: () => Fn, $derived.deep<() => Fn>(() => (i) => i.length): () => Fn
+	type Formatter = (this: Date) => string; // Formatter: Formatter, this: Date
+	let l = ($derived<Formatter>)(function () { // l: Formatter, ($derived<Formatter>)(function () { return this.toISOString(); }): Formatter
+		return this.toISOString();
+	});
 	class B { // B: B
 		x: { fn: Fn }; // x: { fn: Fn; }, fn: Fn, Fn: Fn
 		y: { fn: Fn } = $derived({ fn: (i) => i.length }); // y: { fn: Fn; }, fn: Fn, Fn: Fn, $derived({ fn: (i) => i.length }): { fn: (i: string) => number; }
@@ -24,4 +28,4 @@
 	}
 </script>
 
-{a.fn('')} {b.fn('')} {new A().c} {d.fn('')} {e('')} {f.fn('')} {g.name} {h.name} {j[0].fn('')} {k()('')} {new B().x.fn('')} <!-- a.fn(''): number, b.fn(''): number, new A().c: (t: string) => A<string>, d.fn(''): number, e(''): number, f.fn(''): number, g.name: string, h.name: string, j[0].fn(''): number, k()(''): number, new B().x.fn(''): number -->
+{a.fn('')} {b.fn('')} {new A().c} {d.fn('')} {e('')} {f.fn('')} {g.name} {h.name} {j[0].fn('')} {k()('')} {l.call(new Date())} {new B().x.fn('')} <!-- a.fn(''): number, b.fn(''): number, new A().c: (t: string) => A<string>, d.fn(''): number, e(''): number, f.fn(''): number, g.name: string, h.name: string, j[0].fn(''): number, k()(''): number, l.call(new Date()): string, new B().x.fn(''): number -->

@@ -216,12 +216,9 @@ export function classifyStoresNamedLikeRunes(
     Array.from(storeReferences, (reference) => reference.identifier.name),
   );
   for (const reference of scopeManager.globalScope!.through) {
-    if (
-      !storeReferences.has(reference) &&
-      !isInType(reference.identifier as ESTree.Identifier)
-    ) {
+    // This includes a type such as `typeof $state`.
+    if (!storeReferences.has(reference))
       names.delete(reference.identifier.name);
-    }
   }
   return {
     names,
