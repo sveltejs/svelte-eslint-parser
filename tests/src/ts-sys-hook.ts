@@ -3938,6 +3938,120 @@ module.exports = { version: ${JSON.stringify(version)}, sys: {
     assert.strictEqual(seesCompanion("typescript", "."), "1.0.0 true");
   });
 
+  it("translates with another parser copy when the newest one fails", () => {
+    const realParser = createRequire(import.meta.url).resolve(
+      "@typescript-eslint/parser",
+    );
+    // The newest copy loads, but cannot parse this component, e.g. with an
+    // older TypeScript. The copy of \`typescript-eslint\` can.
+    write(
+      "Foo.svelte",
+      '<script lang="ts">import data from "./data.json" with { type: "json" }; export let count: number;</script>',
+    );
+    write(
+      "node_modules/@typescript-eslint/parser/package.json",
+      JSON.stringify({ name: "@typescript-eslint/parser", version: "99.0.0" }),
+    );
+    write(
+      "node_modules/@typescript-eslint/parser/index.js",
+      `const real = require(${JSON.stringify(realParser)});
+module.exports = { ...real, parseForESLint(code, options) {
+  if (code.includes("with {")) throw new Error("unsupported");
+  return real.parseForESLint(code, options);
+} };`,
+    );
+    const nested =
+      "node_modules/typescript-eslint/node_modules/@typescript-eslint/parser";
+    writePackage("node_modules/typescript-eslint", "typescript-eslint");
+    writePackage(nested, "@typescript-eslint/parser");
+    write(
+      `${nested}/index.js`,
+      `module.exports = require(${JSON.stringify(realParser)});`,
+    );
+    assert.match(
+      seesCompanion("typescript", path.relative(dir, path.dirname(realParser))),
+      / true$/u,
+    );
+  });
+
+  it("refreshes the watch programs of another parser copy", () => {
+    const require = createRequire(import.meta.url);
+    const lib = require.resolve("@typescript-eslint/parser");
+    // Another copy of \`@typescript-eslint/parser\` and typescript-estree.
+    const pnpm = path.join(
+      path.dirname(fs.realpathSync(path.resolve("node_modules/typescript"))),
+      "../..",
+    );
+    const webFolder = fs
+      .readdirSync(pnpm)
+      .filter((name) => name.startsWith("@typescript-eslint+parser@"))
+      .map((name) =>
+        path.join(
+          pnpm,
+          name,
+          "node_modules/@typescript-eslint/parser/dist/index.js",
+        ),
+      )
+      .find(
+        (entry) =>
+          fs.existsSync(entry) &&
+          fs.realpathSync(entry) !== fs.realpathSync(lib),
+      );
+    // Only pnpm installs several copies here.
+    if (!webFolder) return;
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(require.resolve("tsx/esm")).href,
+        "--input-type=module",
+        "-e",
+        `
+        import fs from "node:fs";
+        import path from "node:path";
+        import { createRequire } from "node:module";
+        import assert from "node:assert/strict";
+        const svelte = await import(${JSON.stringify(new URL("../../src/index.ts", import.meta.url).href)});
+        const require = createRequire(import.meta.url);
+        const lib = require(${JSON.stringify(lib)});
+        const web = require(${JSON.stringify(webFolder)});
+        const dir = ${JSON.stringify(dir)};
+        const opts = { tsconfigRootDir: dir, extraFileExtensions: [".svelte"], disallowAutomaticSingleRunInference: true };
+        const source = (type) => '<script ' + ${JSON.stringify(svelteVersion.gte(5) ? "module" : 'context="module"')} + ' lang="ts">export type T = ' + type + ';</script>';
+        const foo = path.join(dir, "lib", "Foo.svelte");
+        const code = 'import type { T } from "../lib/Foo.svelte"; let x: T;';
+        for (const name of ["lib", "web"]) {
+          fs.mkdirSync(path.join(dir, name), { recursive: true });
+          fs.writeFileSync(path.join(dir, name, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "ESNext", moduleResolution: "Bundler", types: [] }, include: ["./*"] }));
+        }
+        fs.writeFileSync(foo, source("string"));
+        fs.writeFileSync(path.join(dir, "web", "app.ts"), code);
+        function type() {
+          const { ast, services } = web.parseForESLint(code, { ...opts, project: "./web/tsconfig.json", filePath: path.join(dir, "web", "app.ts") });
+          const checker = services.program.getTypeChecker();
+          const id = services.esTreeNodeToTSNodeMap.get(ast.body[1].declarations[0].id);
+          return checker.typeToString(checker.getTypeAtLocation(id));
+        }
+        svelte.parseForESLint(source("string"), { ...opts, project: "./lib/tsconfig.json", parser: lib, filePath: foo });
+        assert.equal(type(), "string");
+        fs.writeFileSync(foo, source("number"));
+        svelte.parseForESLint(source("number"), { ...opts, project: "./lib/tsconfig.json", parser: lib, filePath: foo });
+        assert.equal(type(), "number");
+      `,
+      ],
+      {
+        encoding: "utf8",
+        timeout: 30000,
+        env: {
+          // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
+          ...process.env,
+          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+        },
+      },
+    );
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+  });
+
   it("patches the copy that only the running linter reaches", () => {
     writeFakeTypeScript("app/node_modules/typescript", "2.0.0");
     writePackage("tools/node_modules/eslint", "eslint", "9.0.0");
@@ -3987,6 +4101,45 @@ describe("loadModuleCopies", () => {
         { cwd: dir, encoding: "utf8", timeout: 30000 },
       );
       assert.strictEqual(child.stdout.trim(), '[[],["found"],["found"]]');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("finds a package through a user that is already loaded", () => {
+    const dir = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "load-module-copies-")),
+    );
+    try {
+      // Only a workspace package reaches the user, as a config there loads it.
+      const user = path.join(dir, "packages/web/node_modules/some-user");
+      const dependency = path.join(user, "node_modules/some-parser");
+      fs.mkdirSync(dependency, { recursive: true });
+      fs.writeFileSync(path.join(user, "package.json"), "{}");
+      fs.writeFileSync(path.join(user, "index.js"), "");
+      fs.writeFileSync(path.join(dependency, "package.json"), "{}");
+      fs.writeFileSync(
+        path.join(dependency, "index.js"),
+        "module.exports = 'found';",
+      );
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          pathToFileURL(createRequire(import.meta.url).resolve("tsx/esm")).href,
+          "--input-type=module",
+          "-e",
+          `
+          import { createRequire } from "node:module";
+          const { loadModuleCopies } = await import(${JSON.stringify(new URL("../../src/utils/cjs-module.ts", import.meta.url).href)});
+          const before = loadModuleCopies("some-parser", ["some-user"]);
+          createRequire(import.meta.url)(${JSON.stringify(path.join(user, "index.js"))});
+          console.log(JSON.stringify([before, loadModuleCopies("some-parser", ["some-user"])]));
+        `,
+        ],
+        { cwd: dir, encoding: "utf8", timeout: 30000 },
+      );
+      assert.strictEqual(child.stdout.trim(), '[[],["found"]]', child.stderr);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

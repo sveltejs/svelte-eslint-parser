@@ -1,3 +1,4 @@
+import { createRequire } from "module";
 import path from "path";
 import type * as ts from "typescript";
 import type { ESLintExtendedProgram } from "../index.js";
@@ -13,11 +14,14 @@ import {
   analyzeTypeScript,
   analyzeTypeScriptInSvelte,
 } from "./analyze/index.js";
+import { getParser } from "../resolve-parser.js";
 import { setParent } from "./set-parent.js";
 import type { TSESParseForESLintResult } from "./types.js";
 import {
   getCompanionToRefresh,
   getOwnTranslationToRefresh,
+  getTypeScriptEstreeCopy,
+  getWatchProgramCopiesToRefresh,
   ignoreOwnTranslationReads,
   primeTranslationCache,
   rememberServedCompanion,
@@ -195,10 +199,65 @@ function refreshCompanion(
   } catch {
     // The refresh is best effort. Linting the component itself has succeeded.
   } finally {
+    refreshOtherCopies(filePath, companion, parserOptions);
     // typescript-eslint fires the companion's watchers before it looks for a
     // program, so they are told even when the parse throws. Retrying the same
     // code would only redo that work on every parse.
     rememberServedCompanion(filePath, companion.code);
+  }
+}
+
+/**
+ * Tell the watch programs of the other copies of typescript-estree that read
+ * the companion about its new code. See `getWatchProgramCopiesToRefresh`.
+ */
+function refreshOtherCopies(
+  filePath: string,
+  companion: { filePath: string; code: string },
+  parserOptions: NormalizedParserOptions,
+): void {
+  let ownCopy: string | null = null;
+  try {
+    ownCopy = getTypeScriptEstreeCopy(
+      getParser({ lang: "ts" }, parserOptions.parser),
+    );
+  } catch {
+    // Refresh every copy then.
+  }
+  for (const { copy, configs } of getWatchProgramCopiesToRefresh(
+    filePath,
+    companion.code,
+    ownCopy,
+  )) {
+    // The tsconfig files that copy has read. One of them holds the companion,
+    // and typescript-estree looks in the programs it has first, so the others
+    // are not rebuilt.
+    const projectOptions = toProjectOptions(configs);
+    if (!projectOptions) continue;
+    try {
+      const estree = createRequire(import.meta.url)(
+        path.join(copy, "dist", "index.js"),
+      ) as {
+        parseAndGenerateServices: (
+          code: string,
+          options: Record<string, unknown>,
+        ) => unknown;
+      };
+      // Like the parse of the companion above, it fires the companion's
+      // watchers in that copy.
+      estree.parseAndGenerateServices(companion.code, {
+        ...projectOptions,
+        filePath: companion.filePath,
+        // Spread through, though not part of the typed interface.
+        extraFileExtensions: (parserOptions as Record<string, unknown>)
+          .extraFileExtensions,
+        disallowAutomaticSingleRunInference: true,
+        loc: true,
+        range: true,
+      });
+    } catch {
+      // The refresh is best effort.
+    }
   }
 }
 
