@@ -86,8 +86,16 @@ const translations = new Map<string, TranslationEntry>();
 // and only when some reader may not hold the current code, so only those need
 // a refresh after a parse. Keys come from `fileKey`.
 const servedCompanions = new Map<string, Set<string>>();
-// The `.svelte` sources `OWN_TRANSLATION_PARSER` has read. Keys come from `fileKey`.
-const ownTranslationSources = new Map<string, string>();
+// The `.svelte` sources the programs of `OWN_TRANSLATION_PARSER` have read
+// since the last refresh. An empty set means a refresh no program has read
+// yet. Keys come from `fileKey`.
+const ownTranslationReads = new Map<string, Set<string>>();
+// The latest linted source of each component, with the mtime it was linted
+// at, so those programs see an unsaved buffer too. Keys come from `fileKey`.
+const ownLintedSources = new Map<string, { mtimeMs: number; source: string }>();
+// The component whose own reads are not counted in `ownTranslationReads`.
+// See `ignoreOwnTranslationReads`.
+let ownReadsIgnoredKey: string | null = null;
 const patchedSysObjects = new WeakSet();
 const patchedProjectServicePrototypes = new WeakSet();
 // Project services typescript-eslint has used, seen through `openClientFile`.
@@ -425,22 +433,59 @@ export function rememberServedCompanion(
 }
 
 /**
- * The `X.svelte.tsx` path to refresh in the programs of `OWN_TRANSLATION_PARSER`,
- * or `null` when they have the saved source of `sveltePath`.
+ * The `X.svelte.tsx` path to refresh in the programs of `OWN_TRANSLATION_PARSER`
+ * after `source`, the linted source of `sveltePath`, or `null` when every
+ * program that read the component has read `source`.
  *
  * That parser only tells TypeScript about changes to the linted `X.svelte`,
  * while importers resolve to its separate `X.svelte.tsx`.
  */
-export function getOwnTranslationToRefresh(sveltePath: string): string | null {
+export function getOwnTranslationToRefresh(
+  sveltePath: string,
+  source: string,
+): string | null {
   if (!installed) return null;
   const key = fileKey(sveltePath);
-  const source = ownTranslationSources.get(key);
-  if (source === undefined) return null;
-  const current = readUtf8(sveltePath);
-  if (current === null || current === source) return null;
-  // Do not retry the same source on every parse.
-  ownTranslationSources.set(key, current);
+  const mtimeMs = statMtimeMs(sveltePath);
+  if (mtimeMs !== null) ownLintedSources.set(key, { mtimeMs, source });
+  const reads = ownTranslationReads.get(key);
+  // No program holds the component yet.
+  if (reads === undefined) return null;
+  if (reads.size === 1 && reads.has(source)) return null;
+  // Refresh again until a program reads the component. That parser reads its
+  // own buffer instead when the component is its current file.
+  reads.clear();
   return `${sveltePath}.tsx`;
+}
+
+/**
+ * Stop or start counting the reads of `sveltePath` in `ownTranslationReads`.
+ *
+ * The programs of `OWN_TRANSLATION_PARSER` also read a component in `include`
+ * as their own root file, which tells nothing about its `X.svelte.tsx`. They
+ * read it while the component is parsed and refreshed, so those reads are not
+ * counted.
+ */
+export function ignoreOwnTranslationReads(sveltePath: string | null): void {
+  ownReadsIgnoredKey = sveltePath === null ? null : fileKey(sveltePath);
+}
+
+/** What `OWN_TRANSLATION_PARSER` reads for a `.svelte` path: the latest linted source when it is not saved over. */
+function readForOwnTranslation(
+  filePath: string,
+  readFile: () => string | undefined,
+): string | undefined {
+  const key = fileKey(filePath);
+  const linted = ownLintedSources.get(key);
+  const text =
+    linted !== undefined && linted.mtimeMs === statMtimeMs(filePath)
+      ? linted.source
+      : readFile();
+  if (text === undefined || key === ownReadsIgnoredKey) return text;
+  const reads = ownTranslationReads.get(key);
+  if (reads) reads.add(text);
+  else ownTranslationReads.set(key, new Set([text]));
+  return text;
 }
 
 /**
@@ -537,8 +582,9 @@ const OWN_TRANSLATION_PARSER = "typescript-eslint-parser-for-extra-files";
 /** Whether the script parser in `options` is `OWN_TRANSLATION_PARSER`. */
 export function usesOwnTranslationParser(
   options: NormalizedParserOptions,
+  lang: string | undefined,
 ): boolean {
-  const parser = getParserForLang("ts", options.parser) as unknown;
+  const parser = getParserForLang(lang, options.parser) as unknown;
   if (typeof parser === "string") {
     return parser.includes(OWN_TRANSLATION_PARSER);
   }
@@ -673,10 +719,9 @@ function patchTsSys(sys: TsLike["sys"]): void {
         // reach the hook, which is what the exit-time check asks.
         svelteReadFileCount++;
         if (isCalledByOwnTranslationParser()) {
-          const text = originalReadFile(filePath, encoding);
-          if (text !== undefined)
-            ownTranslationSources.set(fileKey(filePath), text);
-          return text;
+          return readForOwnTranslation(filePath, () =>
+            originalReadFile(filePath, encoding),
+          );
         }
         const virtual = translateOnDemand(filePath);
         if (virtual !== null) return virtual;
@@ -729,14 +774,19 @@ function patchTsSys(sys: TsLike["sys"]): void {
   if (typeof sys.realpath === "function") {
     const originalRealpath = sys.realpath.bind(sys);
     sys.realpath = (filePath: string) => {
-      if (
-        typeof filePath === "string" &&
-        filePath.endsWith(SVELTE_COMPANION_SUFFIX) &&
-        !realFileExists(filePath)
-      ) {
-        const sveltePath = filePath.slice(0, -".ts".length);
+      // The same for the virtual `X.svelte.tsx` of `OWN_TRANSLATION_PARSER`.
+      const extension =
+        typeof filePath !== "string"
+          ? null
+          : filePath.endsWith(SVELTE_COMPANION_SUFFIX)
+            ? ".ts"
+            : filePath.endsWith(".svelte.tsx")
+              ? ".tsx"
+              : null;
+      if (extension !== null && !realFileExists(filePath)) {
+        const sveltePath = filePath.slice(0, -extension.length);
         if (realFileExists(sveltePath)) {
-          return `${originalRealpath(sveltePath)}.ts`;
+          return `${originalRealpath(sveltePath)}${extension}`;
         }
       }
       return originalRealpath(filePath);
@@ -837,7 +887,8 @@ export function installTsSysHook(): void {
 export function _resetTranslationCacheForTesting(): void {
   translations.clear();
   servedCompanions.clear();
-  ownTranslationSources.clear();
+  ownTranslationReads.clear();
+  ownLintedSources.clear();
   projectServices.clear();
   activeParserOptions = null;
   fallbackParserOptions = undefined;
