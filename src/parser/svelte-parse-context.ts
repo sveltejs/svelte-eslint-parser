@@ -12,6 +12,59 @@ import type { Scope } from "eslint";
 
 type ScopeManager = Scope.ScopeManager;
 
+/** The ranges of the scripts of a component. */
+export type ScriptRanges = {
+  module: [number, number] | null;
+  instance: [number, number] | null;
+};
+
+function isInRange(
+  node: { range?: [number, number] },
+  range: [number, number] | null,
+): boolean {
+  return Boolean(
+    range && range[0] <= node.range![0] && node.range![1] <= range[1],
+  );
+}
+
+/**
+ * Gets the names that the reactive declarations of the instance script declare, such as `state` in `$: state = writable(0)`.
+ * They are not in the scope yet before `analyzeReactiveScope`.
+ */
+function getReactiveDeclarationNames(
+  topScope: Scope.Scope,
+  instanceScriptRange: [number, number] | null,
+): Set<string> {
+  const names = new Set<string>();
+  for (const statement of (topScope.block as ESTree.Program).body) {
+    if (
+      statement.type !== "LabeledStatement" ||
+      statement.label.name !== "$" ||
+      statement.body.type !== "ExpressionStatement" ||
+      statement.body.expression.type !== "AssignmentExpression" ||
+      !isInRange(statement, instanceScriptRange)
+    ) {
+      continue;
+    }
+    const patterns: ESTree.Node[] = [statement.body.expression.left];
+    for (let pattern = patterns.pop(); pattern; pattern = patterns.pop()) {
+      if (pattern.type === "Identifier") names.add(pattern.name);
+      else if (pattern.type === "ObjectPattern")
+        patterns.push(
+          ...pattern.properties.map((p) =>
+            p.type === "Property" ? p.value : p,
+          ),
+        );
+      else if (pattern.type === "ArrayPattern")
+        patterns.push(...pattern.elements.filter((e) => e != null));
+      else if (pattern.type === "RestElement") patterns.push(pattern.argument);
+      else if (pattern.type === "AssignmentPattern")
+        patterns.push(pattern.left);
+    }
+  }
+  return names;
+}
+
 const runeSymbols: string[] = [
   "$state",
   "$derived",
@@ -105,11 +158,11 @@ function isRunesAsParseContext(
  */
 export function hasRuneReference(
   scopeManager: ScopeManager,
-  moduleScriptRange: [number, number] | null,
+  scriptRanges: ScriptRanges,
 ): boolean {
   const storeReferences = getStoreReferencesNamedLikeRunes(
     scopeManager,
-    moduleScriptRange,
+    scriptRanges,
   );
   return scopeManager.globalScope!.through.some(
     (reference) =>
@@ -140,18 +193,27 @@ function isInType(node: ESTree.Node): boolean {
 function isStoreSubscription(
   name: string,
   topScope: Scope.Scope,
+  scriptRanges: ScriptRanges,
   /** The names being checked, so that `const state = $state.x()` with a `$state` store does not loop. */
   checking = new Set<string>(),
 ): boolean {
   if (checking.has(name)) return false;
   // Svelte removes the types, so a type does not declare the name.
+  // Svelte looks for stores in the scripts, not in the template, such as `{const state = 1}`.
   const def = topScope.set
     .get(name.slice(1))
     ?.defs.find(
-      (def) => !isTypeOnlyNode(def.node) && !isTypeOnlyNode(def.parent),
+      (def) =>
+        !isTypeOnlyNode(def.node) &&
+        !isTypeOnlyNode(def.parent) &&
+        (isInRange(def.name, scriptRanges.module) ||
+          isInRange(def.name, scriptRanges.instance)),
     );
   if (!def) {
-    return false;
+    // e.g. `$: state = writable(0)`
+    return getReactiveDeclarationNames(topScope, scriptRanges.instance).has(
+      name.slice(1),
+    );
   }
   // `import { derived } from 'svelte/store'` does not make `$derived` a store.
   if (
@@ -164,8 +226,18 @@ function isStoreSubscription(
   return (
     def.type !== "Variable" ||
     // `$state` is still a rune in `let state = $state(0)`.
-    !isRuneCall(def.node.init, (rune) =>
-      isStoreSubscription(rune, topScope, new Set([...checking, name])),
+    !isRuneCall(
+      def.node.init,
+      // The module script cannot subscribe to a store, so its runes are always runes.
+      isInRange(def.name, scriptRanges.module)
+        ? () => false
+        : (rune) =>
+            isStoreSubscription(
+              rune,
+              topScope,
+              scriptRanges,
+              new Set([...checking, name]),
+            ),
     ) ||
     // A prop such as `let { state } = $props()` can be a store.
     (name !== "$props" && isPropsCall(def.node.init))
@@ -187,26 +259,35 @@ function isPropsCall(node: ESTree.Node | null | undefined): boolean {
  */
 export function getStoreReferencesNamedLikeRunes(
   scopeManager: ScopeManager,
-  moduleScriptRange: [number, number] | null,
+  scriptRanges: ScriptRanges,
 ): Set<Scope.Reference> {
-  const topScope =
-    scopeManager.scopes.find((scope) => scope.type === "module") ??
-    scopeManager.globalScope!;
-  const names = new Set(
-    runeSymbols.filter((name) => isStoreSubscription(name, topScope)),
-  );
+  const names = getStoreNamesLikeRunes(scopeManager, scriptRanges);
   return new Set(
     scopeManager.globalScope!.through.filter(
       ({ identifier }) =>
         names.has(identifier.name) &&
-        !(
-          moduleScriptRange &&
-          moduleScriptRange[0] <= identifier.range![0] &&
-          identifier.range![1] <= moduleScriptRange[1]
-        ),
+        !isInRange(identifier, scriptRanges.module),
     ),
   );
 }
+
+/** Gets the rune names that are store subscriptions outside the module script. */
+function getStoreNamesLikeRunes(
+  scopeManager: ScopeManager,
+  scriptRanges: ScriptRanges,
+): Set<string> {
+  const topScope =
+    scopeManager.scopes.find((scope) => scope.type === "module") ??
+    scopeManager.globalScope!;
+  return new Set(
+    runeSymbols.filter((name) =>
+      isStoreSubscription(name, topScope, scriptRanges),
+    ),
+  );
+}
+
+/** A name in a JSDoc type query, such as `$state` in `@param {typeof $state} a`. The scope manager does not have it. */
+export type JSDocTypeQuery = { name: string; range: [number, number] };
 
 /**
  * Gets the rune names that are only used as stores,
@@ -214,11 +295,21 @@ export function getStoreReferencesNamedLikeRunes(
  */
 export function classifyStoresNamedLikeRunes(
   scopeManager: ScopeManager,
-  moduleScriptRange: [number, number] | null,
-): { names: Set<string>; mixedReferences: Set<Scope.Reference> } {
+  scriptRanges: ScriptRanges,
+  jsDocTypeQueries: readonly JSDocTypeQuery[] = [],
+): {
+  names: Set<string>;
+  mixedReferences: Set<Scope.Reference>;
+  mixedJSDocTypeQueries: JSDocTypeQuery[];
+} {
   const storeReferences = getStoreReferencesNamedLikeRunes(
     scopeManager,
-    moduleScriptRange,
+    scriptRanges,
+  );
+  const storeNames = getStoreNamesLikeRunes(scopeManager, scriptRanges);
+  const storeJSDocTypeQueries = jsDocTypeQueries.filter(
+    (query) =>
+      storeNames.has(query.name) && !isInRange(query, scriptRanges.module),
   );
   const names = new Set(
     Array.from(storeReferences, (reference) => reference.identifier.name),
@@ -228,12 +319,18 @@ export function classifyStoresNamedLikeRunes(
     if (!storeReferences.has(reference))
       names.delete(reference.identifier.name);
   }
+  for (const query of jsDocTypeQueries) {
+    if (!storeJSDocTypeQueries.includes(query)) names.delete(query.name);
+  }
   return {
     names,
     mixedReferences: new Set(
       [...storeReferences].filter(
         ({ identifier }) => !names.has(identifier.name),
       ),
+    ),
+    mixedJSDocTypeQueries: storeJSDocTypeQueries.filter(
+      (query) => !names.has(query.name),
     ),
   };
 }

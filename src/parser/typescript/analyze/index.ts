@@ -26,6 +26,7 @@ import { setParent } from "../set-parent.js";
 import { getGlobalsForSvelte, globalsForRunes } from "../../globals.js";
 import {
   classifyStoresNamedLikeRunes,
+  type JSDocTypeQuery,
   skipTypes,
   type SvelteParseContext,
 } from "../../svelte-parse-context.js";
@@ -36,6 +37,15 @@ import {
   getInstanceStatements,
   type InstanceGenerics,
 } from "./component.js";
+
+const RE_JSDOC_TYPE_TAG = /(?:^|[\s*])@type\s*\{/u;
+/** A rune name in a type query, such as `typeof $state`. */
+const RE_JSDOC_TYPE_QUERY =
+  /\btypeof\s+(\$(?:state|derived|effect|props|bindable|inspect|host))(?![\w$])/gu;
+/** The parentheses between a JSDoc cast and its expression. */
+const RE_OPEN_PARENTHESES = /^\s*\([\s(]*$/u;
+/** A JSDoc tag that gives a type to the declaration's value. e.g. `@type {T}` and `@satisfies {T}` */
+const RE_JSDOC_CONTEXTUAL_TYPE_TAG = /(?:^|[\s*])@(?:type|satisfies)\s*\{/u;
 
 export type AnalyzeTypeScriptContext = {
   slots: Set<SvelteHTMLElement>;
@@ -119,17 +129,28 @@ export function analyzeTypeScriptInSvelte(
   ctx._beforeResult = result;
 
   setParent(result);
-  const { names: storeNames, mixedReferences: mixedStoreReferences } =
-    classifyStoresNamedLikeRunes(
-      result.scopeManager as eslint.Scope.ScopeManager,
-      context.moduleScriptRange ?? null,
-    );
+  const isJavaScript =
+    !attrs.lang || attrs.lang === "js" || attrs.lang === "javascript";
+  const {
+    names: storeNames,
+    mixedReferences: mixedStoreReferences,
+    mixedJSDocTypeQueries,
+  } = classifyStoresNamedLikeRunes(
+    result.scopeManager as eslint.Scope.ScopeManager,
+    {
+      module: context.moduleScriptRange ?? null,
+      instance: context.instanceScriptRange ?? null,
+    },
+    // TypeScript does not use JSDoc types in TypeScript code.
+    isJavaScript ? getJSDocTypeQueries(result) : [],
+  );
   const derivedHelperId = ctx.generateUniqueId("$derivedArgument");
   analyzeStoreReferenceNames(
     result,
     context.svelteParseContext,
     storeNames,
     mixedStoreReferences,
+    mixedJSDocTypeQueries,
     ctx,
   );
 
@@ -155,8 +176,6 @@ export function analyzeTypeScriptInSvelte(
     ctx,
   );
 
-  const isJavaScript =
-    !attrs.lang || attrs.lang === "js" || attrs.lang === "javascript";
   if (isJavaScript) {
     // Keep leading JSDoc attached to the user's declaration, not to the last
     // synthetic declaration inserted above it.
@@ -325,6 +344,8 @@ function analyzeStoreReferenceNames(
   storeNames: ReadonlySet<string>,
   /** The store references whose name is also used as a rune. */
   mixedStoreReferences: ReadonlySet<eslint.Scope.Reference>,
+  /** The same in JSDoc, such as `$state` in `@param {typeof $state} a`. */
+  mixedJSDocTypeQueries: readonly JSDocTypeQuery[],
   ctx: VirtualTypeScriptContext,
 ) {
   const globals = getGlobalsForSvelte(svelteParseContext);
@@ -352,17 +373,20 @@ function analyzeStoreReferenceNames(
     }
   }
   // One name cannot have the types of both the rune and the store, so use another name for the store.
-  for (const name of new Set(
-    Array.from(mixedStoreReferences, ({ identifier }) => identifier.name),
-  )) {
+  const mixedIdentifiers = [
+    ...Array.from(mixedStoreReferences, ({ identifier }) => ({
+      name: identifier.name,
+      range: identifier.range!,
+      shorthand: isShorthandValue(identifier as TSESTree.Identifier),
+    })),
+    ...mixedJSDocTypeQueries.map((query) => ({ ...query, shorthand: false })),
+  ].sort((a, b) => a.range[0] - b.range[0]);
+  for (const name of new Set(mixedIdentifiers.map(({ name }) => name))) {
     const newName = `${name}${ctx.generateUniqueId("store")}`;
     ctx.renameIdentifiers(
-      Array.from(mixedStoreReferences, ({ identifier }) => identifier)
+      mixedIdentifiers
         .filter((identifier) => identifier.name === name)
-        .map((identifier) => ({
-          range: identifier.range!,
-          shorthand: isShorthandValue(identifier as TSESTree.Identifier),
-        })),
+        .map(({ range, shorthand }) => ({ range, shorthand })),
       name,
       newName,
     );
@@ -428,6 +452,24 @@ function analyzeStoreReferenceNames(
       });
     }
   }
+}
+
+/** Gets the names in JSDoc type queries that look like runes, such as `$state` in `@param {typeof $state} a`. */
+function getJSDocTypeQueries(
+  result: TSESParseForESLintResult,
+): JSDocTypeQuery[] {
+  const queries: JSDocTypeQuery[] = [];
+  for (const comment of result.ast.comments ?? []) {
+    if (comment.type !== "Block" || !comment.value.startsWith("*")) continue;
+    // The value starts after `/*`.
+    const start = comment.range[0] + 2;
+    for (const match of comment.value.matchAll(RE_JSDOC_TYPE_QUERY)) {
+      const name = match[1];
+      const index = start + match.index + match[0].length - name.length;
+      queries.push({ name, range: [index, index + name.length] });
+    }
+  }
+  return queries;
 }
 
 /** Checks whether the identifier is the value of a shorthand property. e.g. `{ a }` and `{ a = 1 }` */
@@ -983,6 +1025,10 @@ function hasContextualType(
   ) {
     return true;
   }
+  // e.g. `/** @type {T} */ ($derived(...))`
+  if (jsDocCode != null && hasJSDocCast(derivedCall, result, jsDocCode)) {
+    return true;
+  }
   let parent: TSESTree.Node = derivedCall.parent;
   while (parent.type === "TSNonNullExpression") parent = parent.parent;
   if (parent.type === "VariableDeclarator") {
@@ -996,13 +1042,20 @@ function hasContextualType(
             : parent.parent,
           result,
           jsDocCode,
+          RE_JSDOC_CONTEXTUAL_TYPE_TAG,
         ))
     );
   }
   if (parent.type === "PropertyDefinition") {
     return (
       Boolean(parent.typeAnnotation) ||
-      (jsDocCode != null && hasJSDocTypeComment(parent, result, jsDocCode))
+      (jsDocCode != null &&
+        hasJSDocTypeComment(
+          parent,
+          result,
+          jsDocCode,
+          RE_JSDOC_CONTEXTUAL_TYPE_TAG,
+        ))
     );
   }
   return (
@@ -1284,6 +1337,7 @@ function hasJSDocTypeComment(
   statement: TSESTree.Node,
   result: TSESParseForESLintResult,
   code: string,
+  tag = RE_JSDOC_TYPE_TAG,
 ): boolean {
   const comments = result.ast.comments ?? [];
   let end = statement.range[0];
@@ -1295,11 +1349,35 @@ function hasJSDocTypeComment(
     if (
       comment.type === "Block" &&
       comment.value.startsWith("*") &&
-      /(?:^|[\s*])@type\s*\{/u.test(comment.value)
+      tag.test(comment.value)
     ) {
       return true;
     }
     end = comment.range[0];
+  }
+  return false;
+}
+
+/**
+ * Checks whether the given expression is in a JSDoc cast. e.g. `/** @type {T} *\/ ($derived(...))`
+ * TypeScript only reads the cast when the comment is just before the parentheses.
+ */
+function hasJSDocCast(
+  node: TSESTree.Node,
+  result: TSESParseForESLintResult,
+  code: string,
+): boolean {
+  const comments = result.ast.comments ?? [];
+  for (let index = comments.length - 1; index >= 0; index--) {
+    const comment = comments[index];
+    if (comment.range[1] > node.range[0]) continue;
+    const between = code.slice(comment.range[1], node.range[0]);
+    return (
+      RE_OPEN_PARENTHESES.test(between) &&
+      comment.type === "Block" &&
+      comment.value.startsWith("*") &&
+      RE_JSDOC_TYPE_TAG.test(comment.value)
+    );
   }
   return false;
 }
