@@ -243,6 +243,108 @@ export const c = $derived.deep({ get: (i) => i.length });
         });
       }
     }
+    if (svelteVersion.gte(5)) {
+      it(`keeps the JSDoc type of a $derived.deep callback with ${projectMode}`, () => {
+        const result = parseForESLint(
+          `<script>
+  /** @satisfies {{ fn: (v: string) => number }} */
+  const a = $derived.deep({ fn: v => v.length });
+  const b = /** @type {{ fn: (v: string) => number }} */ (
+    $derived.deep({ fn: v => v.length })
+  );
+</script>
+{a.fn('hi')} {b.fn('hi')}`,
+          {
+            parser: tsParser,
+            filePath: path.join(directory, "Component.svelte"),
+            tsconfigRootDir: directory,
+            extraFileExtensions: [".svelte"],
+            [projectMode]: projectMode === "project" ? "./tsconfig.json" : true,
+          },
+        );
+        const checker = result.services.program.getTypeChecker();
+        const types: string[] = [];
+        traverseNodes(result.ast, {
+          visitorKeys: result.visitorKeys,
+          enterNode(node) {
+            if (node.type !== "ArrowFunctionExpression") return;
+            types.push(
+              checker.typeToString(
+                checker.getTypeAtLocation(
+                  result.services.esTreeNodeToTSNodeMap.get(node.params[0]),
+                ),
+              ),
+            );
+          },
+          leaveNode() {
+            // noop
+          },
+        });
+        assert.deepStrictEqual(types, ["string", "string"]);
+      });
+      for (const [name, code, expected] of [
+        [
+          "a store in the instance script",
+          `<script module>
+  export const shared = $state({ count: 0 });
+</script>
+<script>
+  /** @type {{ subscribe(run: (value: { count: number }) => void): () => void }} */
+  const state = { subscribe: (run) => (run({ count: 1 }), () => {}) };
+  /** @param {typeof $state} item */
+  function read(item) { return item.count; }
+</script>
+{read($state)}`,
+          "{ count: number; }",
+        ],
+        [
+          "a rune in the module script",
+          `<script module>
+  /** @param {typeof $state} rune */
+  export function check(rune) { return rune; }
+</script>
+<script>
+  /** @type {{ subscribe(run: (value: { count: number }) => void): () => void }} */
+  const state = { subscribe: (run) => (run({ count: 1 }), () => {}) };
+  /** @param {typeof check} item */
+  function read(item) { return item; }
+</script>
+{$state.count}`,
+          "typeof $state",
+        ],
+      ] as const) {
+        it(`keeps a JSDoc type query of ${name} with ${projectMode}`, () => {
+          const result = parseForESLint(code, {
+            parser: tsParser,
+            filePath: path.join(directory, "Component.svelte"),
+            tsconfigRootDir: directory,
+            extraFileExtensions: [".svelte"],
+            [projectMode]: projectMode === "project" ? "./tsconfig.json" : true,
+          });
+          const checker = result.services.program.getTypeChecker();
+          let type: string | null = null;
+          traverseNodes(result.ast, {
+            visitorKeys: result.visitorKeys,
+            enterNode(node) {
+              if (node.type !== "FunctionDeclaration" || type != null) return;
+              type = checker.typeToString(
+                checker.getTypeAtLocation(
+                  result.services.esTreeNodeToTSNodeMap.get(node.params[0]),
+                ),
+              );
+            },
+            leaveNode() {
+              // noop
+            },
+          });
+          assert.strictEqual(type, expected);
+          // The comments keep the original names.
+          assert.ok(
+            result.ast.comments.every((c) => !c.value.includes("_store")),
+          );
+        });
+      }
+    }
     for (const lang of [undefined, "js", "javascript", "svelte.js"]) {
       it(`preserves JSDoc and rune types with ${projectMode}, lang=${lang}`, () => {
         const isScript = lang === "svelte.js";

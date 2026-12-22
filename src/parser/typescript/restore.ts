@@ -288,6 +288,12 @@ function restoreIdentifierNames(
   for (const token of result.ast.tokens || []) {
     token.value = renamedIdentifiers.get(token.value) ?? token.value;
   }
+  // e.g. `@param {typeof $state$_store1} a` in JSDoc
+  for (const comment of result.ast.comments || []) {
+    for (const [newName, originalName] of renamedIdentifiers) {
+      comment.value = comment.value.replaceAll(newName, originalName);
+    }
+  }
 }
 
 /** Restore expression nodes */

@@ -18,6 +18,7 @@ import { addElementToSortedArray } from "../utils/index.js";
 import type { NormalizedParserOptions } from "./parser-options.js";
 import {
   getStoreReferencesNamedLikeRunes,
+  type ScriptRanges,
   type SvelteParseContext,
 } from "./svelte-parse-context.js";
 import { getGlobalsForSvelte } from "./globals.js";
@@ -120,7 +121,7 @@ export function analyzeReactiveScope(
 export function analyzeStoreScope(
   scopeManager: eslint.Scope.ScopeManager,
   svelteParseContext: SvelteParseContext,
-  moduleScriptRange: [number, number] | null,
+  scriptRanges: ScriptRanges,
 ): void {
   const moduleScope = scopeManager.scopes.find(
     (scope) => scope.type === "module",
@@ -133,7 +134,7 @@ export function analyzeStoreScope(
   const globals = getGlobalsForSvelte(svelteParseContext);
   const storeReferences = getStoreReferencesNamedLikeRunes(
     scopeManager,
-    moduleScriptRange,
+    scriptRanges,
   );
 
   for (const reference of [...scopeManager.globalScope!.through]) {
