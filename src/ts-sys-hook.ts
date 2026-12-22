@@ -28,8 +28,10 @@ interface TranslationEntry {
   // Set when the component was parsed, not only read by TypeScript. This also
   // keeps an unsaved buffer, so it is used whatever the current options are.
   primed: boolean;
-  // The Svelte version of the copy that was asked first for the translation.
-  svelte: string;
+  // The copy that was asked first for the translation, and what in its options
+  // changes it. See `getTranslationOptionsKey`.
+  copy: ParserCopy;
+  optionsKey: string;
   // `null` means "no virtual translation at this mtime" — a negative cache
   // so unsupported `.svelte` files don't pay a full Svelte parse on every read.
   virtualCode: string | null;
@@ -289,7 +291,8 @@ export function primeTranslationCache(
     mtimeMs,
     virtualCode,
     primed: true,
-    svelte: thisCopy.svelte,
+    copy: thisCopy,
+    optionsKey: getTranslationOptionsKey(thisCopy),
   });
   state.primeStoredCount++;
 }
@@ -687,20 +690,77 @@ function getFallbackParserOptions(): NormalizedParserOptions[] {
   return fallbackParserOptions;
 }
 
-function translateOnDemand(filePath: string): string | null {
+/**
+ * What in the options of `copy` changes a translation, besides the script
+ * parser. Two workspaces can use the same copy with another runes setting.
+ */
+function getTranslationOptionsKey(copy: ParserCopy): string {
+  const options = copy.activeParserOptions;
+  if (!options) return "";
+  // Spread through, though not part of the typed interface. Without it, each
+  // component reads its own `svelte.config.js`.
+  const configRunes = (
+    options as { svelteConfig?: { compilerOptions?: { runes?: unknown } } }
+  ).svelteConfig?.compilerOptions?.runes;
+  return JSON.stringify([
+    options.svelteFeatures?.runes,
+    typeof configRunes === "function" ? "function" : configRunes,
+  ]);
+}
+
+// The version of the Svelte that each folder resolves, or `null`.
+const svelteVersionByFolder = new Map<string, string | null>();
+
+function getSvelteVersionOf(folder: string): string | null {
+  let version = svelteVersionByFolder.get(folder);
+  if (version !== undefined) return version;
+  version = null;
+  try {
+    const packageJsonPath = createRequire(path.join(folder, "_.js")).resolve(
+      "svelte/package.json",
+    );
+    const packageJson: unknown = JSON.parse(readUtf8(packageJsonPath) ?? "");
+    if (isRecord(packageJson) && typeof packageJson.version === "string") {
+      version = packageJson.version;
+    }
+  } catch {
+    // No Svelte there.
+  }
+  svelteVersionByFolder.set(folder, version);
+  return version;
+}
+
+/**
+ * The copies to translate `filePath` with, in order: first those with the
+ * Svelte that the component's folder resolves, as the latest parse can be in
+ * another workspace. An older Svelte can translate a component it does not
+ * fully understand, such as one with runes.
+ */
+function getCopiesFor(filePath: string): ParserCopy[] {
   // Before `installTsSysHook`, only this copy uses the state.
   const copies = state.copies.length ? state.copies : [thisCopy];
+  if (copies.length === 1) return copies;
+  const version = getSvelteVersionOf(path.dirname(filePath));
+  const matching = copies.filter((copy) => copy.svelte === version);
+  if (!matching.length || matching.length === copies.length) return copies;
+  return [...matching, ...copies.filter((copy) => copy.svelte !== version)];
+}
+
+function translateOnDemand(filePath: string): string | null {
+  const copies = getCopiesFor(filePath);
 
   const mtimeMs = statMtimeMs(filePath);
   if (mtimeMs === null) return null;
 
   const key = fileKey(filePath);
-  const { svelte } = copies[0];
+  const copy = copies[0];
+  const optionsKey = getTranslationOptionsKey(copy);
   const cached = translations.get(key);
   if (
     cached?.mtimeMs === mtimeMs &&
-    // Another Svelte compiler can give another translation.
-    (cached.primed || cached.svelte === svelte)
+    // Another copy or other options can give another translation.
+    (cached.primed ||
+      (cached.copy === copy && cached.optionsKey === optionsKey))
   ) {
     return cached.virtualCode;
   }
@@ -726,7 +786,13 @@ function translateOnDemand(filePath: string): string | null {
     }
   }
   // Store the outcome — including `null` — to negative-cache failed translations.
-  translations.set(key, { mtimeMs, virtualCode, primed: false, svelte });
+  translations.set(key, {
+    mtimeMs,
+    virtualCode,
+    primed: false,
+    copy,
+    optionsKey,
+  });
   return virtualCode;
 }
 

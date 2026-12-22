@@ -14,7 +14,7 @@ import {
   analyzeTypeScript,
   analyzeTypeScriptInSvelte,
 } from "./analyze/index.js";
-import { getParser, getParserForLang } from "../resolve-parser.js";
+import { getParser } from "../resolve-parser.js";
 import { setParent } from "./set-parent.js";
 import type { TSESParseForESLintResult } from "./types.js";
 import {
@@ -160,12 +160,18 @@ function refreshCompanion(
     if (companion) reloadCompanionInProjectServices(companion.filePath);
     return;
   }
-  if (parserOptions.project == null) return;
+  // `false` turns type-aware parsing off.
+  if (!parserOptions.project) return;
   // Each script parser can be another typescript-eslint, with its own programs.
-  const companion = getCompanionToRefresh(
-    filePath,
-    getParserForLang("ts", parserOptions.parser),
-  );
+  // A parser named by a string is resolved from each copy of this package,
+  // which can reach another installation.
+  let reader: unknown;
+  try {
+    reader = getParser({ lang: "ts" }, parserOptions.parser);
+  } catch {
+    return;
+  }
+  const companion = getCompanionToRefresh(filePath, reader);
   if (!companion) return;
   // Parsing the companion path makes typescript-eslint fire the companion's
   // file watcher in every program that holds it, as it does for a linted file.
