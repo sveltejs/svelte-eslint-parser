@@ -14,6 +14,9 @@ import { svelteVersion } from "../../svelte-version.js";
  */
 export const GENERIC_PROPS_INFERENCE_KEY = "$$genericProps";
 
+/** Get the source text in the given range, with the names used in the virtual code. */
+type GetText = (start: number, end: number) => string;
+
 /** The instance script's `generics` attribute and its type parameter names. */
 export type InstanceGenerics = {
   text: string;
@@ -38,7 +41,7 @@ export type InstanceGenerics = {
  */
 export function appendComponentDefaultExport(
   result: TSESParseForESLintResult,
-  source: string,
+  getText: GetText,
   ctx: VirtualTypeScriptContext,
   svelteParseContext: SvelteParseContext,
   instanceScriptRange: [number, number] | null,
@@ -63,7 +66,7 @@ export function appendComponentDefaultExport(
   let propsType: string;
   const runesProps = recoverRunesProps(
     result,
-    source,
+    getText,
     svelteParseContext,
     instanceScriptRange,
   );
@@ -104,7 +107,7 @@ export function appendComponentDefaultExport(
       const probeName = ctx.generateUniqueId("legacyPropsProbe");
       const exportLetType = getLegacyExportLetPropsType(
         instanceStatements,
-        source,
+        getText,
         svelteParseContext,
         (name) => {
           inferredBindings.add(name);
@@ -153,7 +156,7 @@ export function appendComponentDefaultExport(
           node?.type === "TSTypeAliasDeclaration",
       )
       // A declaration may omit its semicolon.
-      .map((node) => `${source.slice(...node.range)};`);
+      .map((node) => `${getText(...node.range)};`);
     code += `function ${scopeName}<${generics.text}>() {${declarations.join("")}return null as any as ${propsType};}`;
     registerRemoval(
       ctx,
@@ -386,7 +389,7 @@ function getDollarDollarPropsType(
  */
 function getLegacyExportLetPropsType(
   instanceStatements: TSESTree.ProgramStatement[],
-  source: string,
+  getText: GetText,
   svelteParseContext: SvelteParseContext,
   inferBinding: (name: string) => string,
 ): string | null {
@@ -408,7 +411,7 @@ function getLegacyExportLetPropsType(
     const localName =
       declarator.id.type === "Identifier" ? declarator.id.name : null;
     const typeText = typeAnnotation
-      ? source.slice(
+      ? getText(
           typeAnnotation.typeAnnotation.range[0],
           typeAnnotation.typeAnnotation.range[1],
         )
@@ -589,7 +592,7 @@ type RecoveredProps =
  */
 function recoverRunesProps(
   result: TSESParseForESLintResult,
-  source: string,
+  getText: GetText,
   svelteParseContext: SvelteParseContext,
   instanceScriptRange: [number, number] | null,
 ): RecoveredProps | null {
@@ -651,11 +654,11 @@ function recoverRunesProps(
     if (type) {
       return {
         kind: "explicit",
-        type: source.slice(type.range[0], type.range[1]),
+        type: getText(type.range[0], type.range[1]),
       };
     }
     if (declId.type === "ObjectPattern") {
-      return inferPropsFromObjectPattern(declId, source);
+      return inferPropsFromObjectPattern(declId, getText);
     }
   }
   return null;
@@ -679,7 +682,7 @@ function isTopLevelDeclarator(
  */
 function inferPropsFromObjectPattern(
   pattern: TSESTree.ObjectPattern,
-  source: string,
+  getText: GetText,
 ): RecoveredProps {
   const members: string[] = [];
   const defaulted: string[] = [];
@@ -738,7 +741,7 @@ function inferPropsFromObjectPattern(
       }
       // ESTree ranges exclude wrapping parens, so a sequence expression default
       // would slice to `1, 2` and make the probe object literal invalid.
-      defaulted.push(`${key}: (${source.slice(def.range[0], def.range[1])})`);
+      defaulted.push(`${key}: (${getText(def.range[0], def.range[1])})`);
     } else {
       members.push(`${key}: any`);
     }
