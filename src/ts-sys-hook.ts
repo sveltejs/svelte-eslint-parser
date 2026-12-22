@@ -129,7 +129,9 @@ interface HookState {
   patchedSysObjects: WeakSet<object>;
   patchedProjectServicePrototypes: WeakSet<object>;
   // Project services typescript-eslint has used, seen through `openClientFile`.
-  projectServices: Set<ProjectServiceLike>;
+  // Weak, so that `clearCaches()` of typescript-eslint can release them.
+  projectServices: Set<WeakRef<ProjectServiceLike>>;
+  knownProjectServices: WeakSet<ProjectServiceLike>;
   installed: boolean;
   parserOptionsInspected: boolean;
   patchAppliedCount: number;
@@ -159,6 +161,7 @@ const state: HookState = ((globalThis as Record<symbol, HookState | undefined>)[
   patchedSysObjects: new WeakSet(),
   patchedProjectServicePrototypes: new WeakSet(),
   projectServices: new Set(),
+  knownProjectServices: new WeakSet(),
   installed: false,
   parserOptionsInspected: false,
   patchAppliedCount: 0,
@@ -313,6 +316,12 @@ function translateCompanion(companionPath: string): string | null {
   // A real runes module wins; never shadow it.
   if (realFileExists(companionPath)) {
     warnCompanionConflict(companionPath, sveltePath);
+    return null;
+  }
+  // TypeScript probes `X.svelte.ts` for an explicit `./X.svelte.js` import too.
+  const jsModulePath = `${sveltePath}.js`;
+  if (realFileExists(jsModulePath)) {
+    warnCompanionConflict(jsModulePath, sveltePath);
     return null;
   }
   // A package's own `X.svelte.d.ts`, as `svelte-package` emits, wins too.
@@ -590,7 +599,12 @@ export function getOwnTranslationToRefresh(
  * a client file would move it out of the configured project.
  */
 export function reloadCompanionInProjectServices(companionPath: string): void {
-  for (const service of projectServices) {
+  for (const ref of projectServices) {
+    const service = ref.deref();
+    if (!service) {
+      projectServices.delete(ref);
+      continue;
+    }
     const info = service.getScriptInfo(companionPath);
     if (!info || info.isScriptOpen?.()) continue;
     info.reloadFromFile?.();
@@ -626,6 +640,12 @@ function readUtf8(filePath: string): string | null {
   }
 }
 
+/** The TypeScript parser that typescript-eslint uses for `.ts` files, if found. */
+export function getTypeScriptParser():
+  NormalizedParserOptions["parser"] | null {
+  return getFallbackParserOptions()?.parser ?? null;
+}
+
 /** Fallback options for translations requested before the first `.svelte` parse. */
 function getFallbackParserOptions(): NormalizedParserOptions | null {
   if (fallbackParserOptions !== undefined) return fallbackParserOptions;
@@ -642,6 +662,27 @@ function getFallbackParserOptions(): NormalizedParserOptions | null {
     fallbackParserOptions = parser ? normalizeParserOptions({ parser }) : null;
   }
   return fallbackParserOptions;
+}
+
+// A `<script lang="ts">` or `<script lang="typescript">`.
+const TS_SCRIPT = /<script\b[^>]*\slang\s*=\s*["']?(?:ts|typescript)\b/iu;
+
+function translateWith(
+  copy: ParserCopy,
+  filePath: string,
+  source: string,
+): string | null {
+  const active = copy.activeParserOptions;
+  const options = active ?? copy.getFallbackParserOptions();
+  if (!options) return null;
+  const virtualCode = copy.translate(filePath, source, options);
+  if (virtualCode !== null || !active || !TS_SCRIPT.test(source)) {
+    return virtualCode;
+  }
+  // The latest parse may have used options for JavaScript only, e.g. from
+  // another config block. A TypeScript component still needs a TypeScript parser.
+  const typed = copy.getFallbackParserOptions();
+  return typed ? copy.translate(filePath, source, typed) : null;
 }
 
 function translateOnDemand(filePath: string): string | null {
@@ -668,10 +709,7 @@ function translateOnDemand(filePath: string): string | null {
     // A copy can have options for JavaScript only, an older Svelte compiler, or
     // no TypeScript parser. Another one may still translate the component.
     for (const copy of copies) {
-      const parserOptions =
-        copy.activeParserOptions ?? copy.getFallbackParserOptions();
-      if (!parserOptions) continue;
-      virtualCode = copy.translate(filePath, svelteSource, parserOptions);
+      virtualCode = translateWith(copy, filePath, svelteSource);
       if (virtualCode !== null) break;
     }
   }
@@ -712,22 +750,38 @@ export function usesOwnTranslationParser(
  * Only called for `package.json`, `.svelte` and companion paths.
  */
 function isCalledByOwnTranslationParser(): boolean {
-  return captureCallerFiles().some(
-    (file) => getPackageName(file) === OWN_TRANSLATION_PARSER,
+  return captureCallers().some(
+    ({ file }) =>
+      file !== null && getPackageName(file) === OWN_TRANSLATION_PARSER,
   );
 }
 
-// A frame without `Error.prepareStackTrace`: `at fn (file:1:2)` or `at file:1:2`.
-const STACK_FRAME_FILE = /(?:\(|\bat (?:async )?)([^()]+):\d+:\d+\)?$/u;
+/**
+ * Whether TypeScript reads a `package.json` to resolve a module. It also reads
+ * one as a JSON module for `import pkg from "./package.json"`, which must see
+ * the real content.
+ */
+function isReadForModuleResolution(): boolean {
+  return captureCallers().some(({ name }) => name === "getPackageJsonInfo");
+}
 
-/** The files in the current stack, with room for the callers above this file's frames. */
-function captureCallerFiles(): string[] {
+// A frame without `Error.prepareStackTrace`: `at fn (file:1:2)` or `at file:1:2`.
+const STACK_FRAME = /\bat (?:async )?(?:(\S+) \()?([^()]+):\d+:\d+\)?$/u;
+
+interface Caller {
+  file: string | null;
+  /** The function name, without the class name. */
+  name: string | null;
+}
+
+/** The current stack, with room for the callers above this file's frames. */
+function captureCallers(): Caller[] {
   const { stackTraceLimit } = Error;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- only put back
   const prepareStackTrace = Error.prepareStackTrace;
   let changed = false;
   try {
-    Error.stackTraceLimit = 12;
+    Error.stackTraceLimit = 20;
     changed = true;
   } catch {
     // `--frozen-intrinsics` makes it read-only. The default limit of 10 still
@@ -745,14 +799,18 @@ function captureCallerFiles(): string[] {
   if (structured) Error.prepareStackTrace = prepareStackTrace;
   if (changed) Error.stackTraceLimit = stackTraceLimit;
   if (Array.isArray(stack)) {
-    return (stack as NodeJS.CallSite[]).flatMap(
-      (callSite) => callSite.getFileName() ?? [],
-    );
+    return (stack as NodeJS.CallSite[]).map((callSite) => ({
+      file: callSite.getFileName() ?? null,
+      name: callSite.getFunctionName() ?? null,
+    }));
   }
   if (typeof stack !== "string") return [];
-  return stack
-    .split("\n")
-    .flatMap((frame) => STACK_FRAME_FILE.exec(frame)?.[1] ?? []);
+  return stack.split("\n").flatMap((frame) => {
+    const match = STACK_FRAME.exec(frame);
+    return match
+      ? [{ file: match[2], name: match[1]?.split(".").pop() ?? null }]
+      : [];
+  });
 }
 
 const packageNames = new Map<string, string | null>();
@@ -844,11 +902,9 @@ function patchTsSys(sys: TsLike["sys"]): void {
           return virtual;
         }
       } else if (path.basename(filePath) === "package.json") {
-        // This is also what `import pkg from "./package.json"` sees under
-        // `resolveJsonModule`, so its type gains the added entries. Harmless.
         const packageJsonText = originalReadFile(filePath, encoding);
-        return packageJsonText === undefined
-          ? undefined
+        return packageJsonText === undefined || !isReadForModuleResolution()
+          ? packageJsonText
           : redirectSvelteSubpathTargets(packageJsonText, () =>
               isCalledByOwnTranslationParser()
                 ? OWN_TRANSLATION_FALLBACKS
@@ -907,7 +963,10 @@ function patchProjectService(proto: ProjectServiceLike | undefined): void {
     this: ProjectServiceLike,
     ...args: unknown[]
   ) {
-    projectServices.add(this);
+    if (!state.knownProjectServices.has(this)) {
+      state.knownProjectServices.add(this);
+      projectServices.add(new WeakRef(this));
+    }
     return originalOpenClientFile.apply(this, args);
   };
 }
@@ -1035,6 +1094,7 @@ export function _resetTranslationCacheForTesting(): void {
   servedCompanions.clear();
   ownTranslationSources.clear();
   projectServices.clear();
+  state.knownProjectServices = new WeakSet();
   for (const copy of state.copies) copy.activeParserOptions = null;
   thisCopy.activeParserOptions = null;
   fallbackParserOptions = undefined;

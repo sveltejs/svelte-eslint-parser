@@ -248,7 +248,7 @@ function getDefaultEventsType(
   if (forwardedEvents.size) {
     // The component passes on the original event. As in svelte2tsx, its type is
     // added to the one for any name.
-    const members = [...forwardedEvents].map(([name, native]) => {
+    const members = Array.from(forwardedEvents, ([name, native]) => {
       const key = JSON.stringify(name);
       const handler = JSON.stringify(`on${name}`);
       // The `onerror` handler can also get a string.

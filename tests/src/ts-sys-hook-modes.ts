@@ -165,13 +165,13 @@ describe("ts.sys hook modes", () => {
         const dir = ${JSON.stringify(dir)};
         const eslint = new ESLint({ cwd: dir, overrideConfigFile: true, overrideConfig: ${config} });
         const results = await eslint.lintFiles(["."]);
-        // Whether the TypeScript in require.cache is patched: it rewrites a
-        // \`.svelte\` subpath target in a package.json, whatever the parser options.
+        // Whether the TypeScript in require.cache is patched: it serves a
+        // companion for a TypeScript component, whatever the parser options.
         const cached = Object.keys(createRequire(import.meta.url).cache).find((p) => p.endsWith(path.join("typescript", "lib", "typescript.js")));
-        const probe = path.join(dir, "probe", "package.json");
+        const probe = path.join(dir, "probe", "Probe.svelte");
         fs.mkdirSync(path.dirname(probe));
-        fs.writeFileSync(probe, JSON.stringify({ exports: { "./Foo.svelte": "./Foo.svelte" } }));
-        const patched = cached ? createRequire(import.meta.url)(cached).sys.readFile(probe) !== fs.readFileSync(probe, "utf8") : false;
+        fs.writeFileSync(probe, '<script lang="ts">export let a: number;</script>');
+        const patched = cached ? createRequire(import.meta.url)(cached).sys.fileExists(probe + ".ts") : false;
         console.log(JSON.stringify({ patched, results: results.map((r) => ({ file: path.basename(r.filePath), messages: r.messages.map((m) => [m.ruleId, m.line, m.column, m.message]) })) }));
         `,
         flag,

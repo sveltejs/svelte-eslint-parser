@@ -69,7 +69,7 @@ export function svelteToVirtualTypeScript(
         insertedSemicolonIndexes: scripts.insertedSemicolonIndexes,
       },
     );
-    return tsCtx.script;
+    return tsCtx.getCompanionScript();
   } catch {
     return null;
   }

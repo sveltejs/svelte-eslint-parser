@@ -143,6 +143,7 @@ export function analyzeTypeScriptInSvelte(
   const scriptTransformers: TransformInfo[] = [
     ...analyzeReactiveScopes(result),
     ...legacyPropsTransformers,
+    ...markInstanceExports(result, context.instanceScriptRange ?? null),
   ];
   const renderTransformers: TransformInfo[] = [];
   const rootScopeTransformers: TransformInfo[] = [];
@@ -254,6 +255,36 @@ export function analyzeTypeScript(
   ctx.appendOriginalToEnd();
 
   return ctx;
+}
+
+/**
+ * Mark the `export` of the declarations in the instance script, and its
+ * `export { a as b }`, to leave them out of the companion. See `getCompanionScript`.
+ */
+function* markInstanceExports(
+  result: TSESParseForESLintResult,
+  instanceScriptRange: [number, number] | null,
+): Iterable<TransformInfo> {
+  for (const statement of getInstanceStatements(result, instanceScriptRange)) {
+    if (
+      statement.type !== "ExportNamedDeclaration" ||
+      statement.exportKind === "type" ||
+      statement.source
+    ) {
+      continue;
+    }
+    // Only the `export` keyword, so that the transforms in the declaration still apply.
+    const end = statement.declaration?.range[0] ?? statement.range[1];
+    yield {
+      node: { range: [statement.range[0], end] } as TSESTree.Node,
+      transform: (ctx) => {
+        ctx.appendOriginal(statement.range[0]);
+        const start = ctx.script.length;
+        ctx.appendOriginal(end);
+        ctx.addCompanionBlank(start, ctx.script.length);
+      },
+    };
+  }
 }
 
 function hasExportDeclaration(ast: TSESParseForESLintResult["ast"]): boolean {

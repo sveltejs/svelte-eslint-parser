@@ -18,6 +18,7 @@ import type { TSESParseForESLintResult } from "./types.js";
 import {
   getCompanionToRefresh,
   getOwnTranslationToRefresh,
+  getTypeScriptParser,
   primeTranslationCache,
   PROJECT_SERVICES,
   reloadCompanionInProjectServices,
@@ -41,7 +42,7 @@ export function parseTypeScriptInSvelte(
 
   // Share the shim with the ts.sys hook so projectService reads hit a cache.
   if (parserOptions.filePath) {
-    primeTranslationCache(parserOptions.filePath, tsCtx.script);
+    primeTranslationCache(parserOptions.filePath, tsCtx.getCompanionScript());
     // Before the component's own parse, so when the program already holds the
     // companion, the component's rules see it current too, as in a component
     // that imports itself.
@@ -122,24 +123,26 @@ function refreshCompanion(
   filePath: string,
   parserOptions: NormalizedParserOptions,
 ): void {
+  // Every project service that holds the companion, whatever the config of
+  // the component is. A `.ts` importer can use another config.
+  const forServices = getCompanionToRefresh(filePath, PROJECT_SERVICES);
+  if (forServices) reloadCompanionInProjectServices(forServices.filePath);
+  if (!parserOptions.project) return;
+  let parser = parserOptions.parser;
   // Without `project`, that parser only calls `@typescript-eslint/parser`.
-  if (parserOptions.project && usesOwnTranslationParser(parserOptions)) {
+  if (usesOwnTranslationParser(parserOptions)) {
     refreshOwnTranslation(filePath, parserOptions);
-    return;
+    // That parser resolves `./X.svelte` to its own translation, never to the
+    // companion. But the programs of typescript-eslint for `.ts` files can
+    // hold the companion. Do not ask that parser to parse it.
+    const typeScriptParser = getTypeScriptParser();
+    if (!typeScriptParser) return;
+    parser = typeScriptParser;
   }
-  if (
-    parserOptions.projectService != null ||
-    parserOptions.EXPERIMENTAL_useProjectService != null
-  ) {
-    const companion = getCompanionToRefresh(filePath, PROJECT_SERVICES);
-    if (companion) reloadCompanionInProjectServices(companion.filePath);
-    return;
-  }
-  if (parserOptions.project == null) return;
   // Each script parser can be another typescript-eslint, with its own programs.
   const companion = getCompanionToRefresh(
     filePath,
-    getParserForLang("ts", parserOptions.parser),
+    getParserForLang("ts", parser),
   );
   if (!companion) return;
   // Parsing the companion path makes typescript-eslint fire the companion's
@@ -164,6 +167,7 @@ function refreshCompanion(
       { lang: "ts" },
       {
         ...parserOptions,
+        parser,
         ...(narrowed ?? { project: parserOptions.project }),
         filePath: companion.filePath,
         disallowAutomaticSingleRunInference: true,

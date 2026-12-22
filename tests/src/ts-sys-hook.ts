@@ -149,6 +149,7 @@ function childEnv(hookFlag: string | undefined): NodeJS.ProcessEnv {
   else env.SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK = hookFlag;
   return env;
 }
+
 const DEFAULT_EVENTS_TYPE =
   "{ [evt: string]: typeof globalThis extends { CustomEvent: { prototype: infer E } } ? E : any }";
 
@@ -381,20 +382,32 @@ describe("ts.sys.readFile hook wiring", () => {
   });
 
   it("re-translates fallback results once real options are known", () => {
-    withTempSvelteFile(TS_SCRIPT, (filePath) => {
+    withTempSvelteFile(JS_SCRIPT, (filePath) => {
       const sys = { readFile: (p: string) => fs.readFileSync(p, "utf-8") };
       _patchTsSysForTesting(sys);
 
       const before = sys.readFile(filePath);
-      assert.match(before, /let count: number/);
+      assert.notStrictEqual(before, JS_SCRIPT);
 
-      // These options have no TS parser, so re-translation fails and the
-      // read falls through to raw source — proving the fallback entry was
-      // dropped rather than served from cache.
+      // These options have no TS parser, so re-translation of a JavaScript
+      // component fails and the read falls through to raw source — proving
+      // the fallback entry was dropped rather than served from cache.
       rememberParserOptions(
         normalizeParserOptions({ filePath, ecmaVersion: 2024 }),
       );
-      assert.strictEqual(sys.readFile(filePath), TS_SCRIPT);
+      assert.strictEqual(sys.readFile(filePath), JS_SCRIPT);
+    });
+  });
+
+  it("translates a TypeScript component with options for JavaScript only", () => {
+    withTempSvelteFile(TS_SCRIPT, (filePath) => {
+      const sys = { readFile: (p: string) => fs.readFileSync(p, "utf-8") };
+      _patchTsSysForTesting(sys);
+      // e.g. the latest parse was in a config block for JavaScript.
+      rememberParserOptions(
+        normalizeParserOptions({ filePath, ecmaVersion: 2024 }),
+      );
+      assert.match(sys.readFile(filePath), /let count: number/);
     });
   });
 });
@@ -2345,7 +2358,13 @@ describe("ts.sys `package.json` subpath targets (unit)", () => {
       fs.writeFileSync(packageJsonPath, packageJsonText, "utf-8");
       const sys = { readFile: (p: string) => fs.readFileSync(p, "utf-8") };
       _patchTsSysForTesting(sys);
-      return sys.readFile(packageJsonPath);
+
+      // The name of the function in TypeScript that reads it to resolve a module.
+      function getPackageJsonInfo() {
+        return sys.readFile(packageJsonPath);
+      }
+
+      return getPackageJsonInfo();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -2359,6 +2378,21 @@ describe("ts.sys `package.json` subpath targets (unit)", () => {
   function redirect(packageJson: object): unknown {
     return JSON.parse(readThroughHook(JSON.stringify(packageJson)));
   }
+
+  it("leaves the `package.json` that is not read to resolve a module", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-sys-hook-"));
+    try {
+      const packageJsonPath = path.join(dir, "package.json");
+      const text = JSON.stringify({ exports: { "./W.svelte": "./W.svelte" } });
+      fs.writeFileSync(packageJsonPath, text, "utf-8");
+      const sys = { readFile: (p: string) => fs.readFileSync(p, "utf-8") };
+      _patchTsSysForTesting(sys);
+      // e.g. `import pkg from "./package.json"` with `resolveJsonModule`.
+      assert.strictEqual(sys.readFile(packageJsonPath), text);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it("points a `*.svelte` `exports` target at the companion", () => {
     assert.deepStrictEqual(
@@ -3183,7 +3217,7 @@ for (const hookFlag of [undefined, "1"]) {
       try {
         // An upper-case name, so a case-insensitive file system gets the path lower-cased.
         const componentPath = path.join(dir, "Comp.svelte");
-        const component = (type) => '<script lang="ts">export const count: ' + type + ' = null!;</script>{count}';
+        const component = (type) => '<script context="module" lang="ts">export const count: ' + type + ' = null!;</script>{count}';
         fs.writeFileSync(componentPath, component("number"));
         const compilerOptions = { strict: true, module: "ESNext", moduleResolution: "Bundler", types: [], paths: { svelte: [${JSON.stringify(svelteTypesPath)}] } };
         fs.writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions, include: ["./*.svelte", "./*.ts"] }));
@@ -3362,7 +3396,7 @@ for (const hookFlag of [undefined, "1"]) {
       const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "companion-retry-")));
       try {
         const compilerOptions = { strict: true, module: "ESNext", moduleResolution: "Bundler", types: [] };
-        const component = (type) => '<script lang="ts">export const count: ' + type + ' = null!;</script>{count}';
+        const component = (type) => '<script context="module" lang="ts">export const count: ' + type + ' = null!;</script>{count}';
         const componentPath = path.join(dir, "Foo.svelte");
         fs.writeFileSync(componentPath, component("number"));
         fs.writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions, include: ["./*.svelte"] }));
@@ -3715,6 +3749,140 @@ describe("typescript-eslint-parser-for-extra-files with the hook", () => {
   });
 });
 
+describe("default hook regressions", () => {
+  it("does not give importers the instance exports as named exports", () => {
+    const diagnostics = typeCheckConsumer(
+      `<script lang="ts">
+  export let count: number;
+  export function reset() { count = 0; }
+</script>
+<p>{count}</p>`,
+      `import { count, reset } from "./Foo";\nexport const x: number = count;\nreset();`,
+    );
+    assert.deepStrictEqual(
+      diagnostics.map((d) => d.code).sort((a, b) => a - b),
+      [2614, 2614],
+    );
+  });
+
+  it("does not hide a real `X.svelte.js` module", () => {
+    withTempSvelteFile(TS_SCRIPT, (filePath) => {
+      _resetTranslationCacheForTesting();
+      rememberParserOptions(makeParserOptions(filePath));
+      fs.writeFileSync(`${filePath}.js`, "export const value = 123;");
+      try {
+        const sys = {
+          fileExists: (name: string) => fs.existsSync(name),
+          readFile: (name: string) =>
+            fs.existsSync(name) ? fs.readFileSync(name, "utf8") : undefined,
+        };
+        _patchTsSysForTesting(sys);
+        withoutHookWarnings(() => {
+          assert.strictEqual(sys.fileExists(`${filePath}.ts`), false);
+        });
+      } finally {
+        fs.rmSync(`${filePath}.js`);
+      }
+    });
+  });
+
+  /** Runs `body` with the hook in a subprocess, in a folder with `Foo.svelte` and a `tsconfig.json`. */
+  function runInFolder(body: string, nodeArgs: string[] = []) {
+    const dir = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "ts-sys-hook-default-")),
+    );
+    try {
+      const child = spawnSync(
+        process.execPath,
+        [
+          ...nodeArgs,
+          "--import",
+          "tsx/esm",
+          "--input-type=module",
+          "-e",
+          `
+        import assert from "node:assert/strict";
+        import fs from "node:fs";
+        import path from "node:path";
+        import { createRequire } from "node:module";
+        import * as tsParser from "@typescript-eslint/parser";
+        import * as parser from ${JSON.stringify(new URL("../../src/index.ts", import.meta.url).href)};
+        const dir = ${JSON.stringify(dir)};
+        const ts = createRequire(import.meta.url)("typescript");
+        const foo = path.join(dir, "Foo.svelte");
+        const component = (type) => '<script lang="ts">export let count: ' + type + ";</script>";
+        fs.writeFileSync(foo, component("number"));
+        fs.writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "ESNext", moduleResolution: "Bundler" }, include: ["*.svelte", "*.ts"] }));
+        ${body}
+      `,
+        ],
+        { encoding: "utf8", timeout: 30000, env: childEnv(undefined) },
+      );
+      assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("translates a TypeScript component after a parse for JavaScript only", () => {
+    runInFolder(`
+        parser.parseForESLint("<p>Hello</p>", { filePath: path.join(dir, "Page.svelte") });
+        assert.equal(ts.sys.fileExists(foo + ".ts"), true);
+    `);
+  });
+
+  it("refreshes the project service of a `.ts` importer that uses another config", () => {
+    runInFolder(`
+        const code = 'import Foo from "./Foo.svelte"; export { Foo };';
+        fs.writeFileSync(path.join(dir, "consumer.ts"), code);
+        const base = { tsconfigRootDir: dir, extraFileExtensions: [".svelte"], disallowAutomaticSingleRunInference: true };
+        const read = () => tsParser.parseForESLint(code, { ...base, projectService: true, filePath: path.join(dir, "consumer.ts") })
+          .services.program.getSourceFile(foo + ".ts").text.match(/count: \\w+/)[0];
+        assert.equal(read(), "count: number");
+        parser.parseForESLint(component("string"), { ...base, project: "./tsconfig.json", filePath: foo, parser: tsParser });
+        assert.equal(read(), "count: string");
+    `);
+  });
+
+  it("refreshes a `.ts` importer when typescript-eslint-parser-for-extra-files lints the component", () => {
+    runInFolder(`
+        const extra = await import("typescript-eslint-parser-for-extra-files");
+        fs.symlinkSync(${JSON.stringify(path.resolve("node_modules"))}, path.join(dir, "node_modules"), "dir");
+        const code = 'import Foo from "./Foo.svelte"; export { Foo };';
+        fs.writeFileSync(path.join(dir, "consumer.ts"), code);
+        const options = { tsconfigRootDir: dir, project: "./tsconfig.json", extraFileExtensions: [".svelte"], disallowAutomaticSingleRunInference: true };
+        const read = () => tsParser.parseForESLint(code, { ...options, filePath: path.join(dir, "consumer.ts") })
+          .services.program.getSourceFile(foo + ".ts").text.match(/count: \\w+/)[0];
+        assert.equal(read(), "count: number");
+        fs.writeFileSync(foo, component("string"));
+        parser.parseForESLint(component("string"), { ...options, filePath: foo, parser: extra });
+        assert.equal(read(), "count: string");
+        parser.parseForESLint(component("boolean"), { ...options, filePath: foo, parser: extra });
+        assert.equal(read(), "count: boolean");
+    `);
+  });
+
+  it("lets typescript-eslint release its project services", () => {
+    runInFolder(
+      `
+        fs.writeFileSync(path.join(dir, "a.ts"), "export const a = 1;");
+        const services = [];
+        for (let i = 0; i < 3; i++) {
+          const result = tsParser.parseForESLint("export const a = 1;", { projectService: true, tsconfigRootDir: dir, filePath: path.join(dir, "a.ts") });
+          services.push(new WeakRef(result.services.program));
+          tsParser.clearCaches();
+        }
+        for (let i = 0; i < 5; i++) {
+          globalThis.gc();
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.ok(services.filter((s) => s.deref()).length <= 1);
+    `,
+      ["--expose-gc"],
+    );
+  });
+});
+
 describe("TypeScript copies", () => {
   let dir: string;
   beforeEach(() => {
@@ -3897,7 +4065,7 @@ describe("several copies of this package", () => {
       fs.mkdtempSync(path.join(os.tmpdir(), "ts-sys-hook-copies-")),
     );
     copyRoot = path.join(dir, "plugin");
-    // eslint-disable-next-line n/no-unsupported-features/node-builtins -- Works in Node.js 18 too, where it is experimental.
+
     fs.cpSync(path.resolve("src"), path.join(copyRoot, "src"), {
       recursive: true,
     });
