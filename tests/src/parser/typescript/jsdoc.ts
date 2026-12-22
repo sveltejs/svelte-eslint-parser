@@ -252,8 +252,11 @@ export const c = $derived.deep({ get: (i) => i.length });
   const b = /** @type {{ fn: (v: string) => number }} */ (
     $derived.deep({ fn: v => v.length })
   );
+  const c = /** @satisfies {{ fn: (v: string) => number }} */ (
+    $derived.deep({ fn: v => v.length })
+  );
 </script>
-{a.fn('hi')} {b.fn('hi')}`,
+{a.fn('hi')} {b.fn('hi')} {c.fn('hi')}`,
           {
             parser: tsParser,
             filePath: path.join(directory, "Component.svelte"),
@@ -280,7 +283,7 @@ export const c = $derived.deep({ get: (i) => i.length });
             // noop
           },
         });
-        assert.deepStrictEqual(types, ["string", "string"]);
+        assert.deepStrictEqual(types, ["string", "string", "string"]);
       });
       for (const [name, code, expected] of [
         [
