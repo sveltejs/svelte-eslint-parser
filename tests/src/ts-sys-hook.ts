@@ -4370,7 +4370,7 @@ describeSvelte5("`{@attach}` expressions typed from `svelte/elements`", () => {
   let { ...rest }: HTMLAttributes<HTMLDivElement> = $props();
 </script>
 <div {...rest}></div>`;
-  for (const { name, componentSource, template, errors } of [
+  for (const { name, componentSource, script, template, errors } of [
     {
       name: "types an attachment on an HTML element",
       template: `<div {@attach (element) => { void element.offsetWidth.toFixed(); }}></div>`,
@@ -4402,16 +4402,49 @@ describeSvelte5("`{@attach}` expressions typed from `svelte/elements`", () => {
       template: `<Foo value="" {@attach (element) => { void element.anything(); }} />`,
       errors: [7006],
     },
+    {
+      name: "types an attachment on `svelte:component` from its attachment prop",
+      componentSource: forwardingComponent,
+      template: `<svelte:component this={Foo} {@attach (element) => { void element.offsetWidth.toFixed(); }} />`,
+      errors: [],
+    },
+    {
+      name: "types an attachment on a nullable `svelte:component` in an object",
+      componentSource: forwardingComponent,
+      script: "declare const views: { Main: typeof Foo | null };",
+      template: `<svelte:component this={views.Main} {@attach (element) => { void element.offsetWidth.trim(); }} />`,
+      errors: [2339],
+    },
+    {
+      name: "leaves the attachment parameter implicitly `any` on a `svelte:component` it cannot name",
+      componentSource: forwardingComponent,
+      template: `<svelte:component this={(() => Foo)()} {@attach (element) => { void element.anything(); }} />`,
+      errors: [7006],
+    },
+    {
+      name: "types an attachment on an SVG element",
+      template: `<svg {@attach (element) => { void element.viewBox.baseVal.width.toFixed(); }}></svg>`,
+      errors: [],
+    },
+    {
+      name: "types an attachment next to a local `Element` type",
+      script: `type Element = { foo: string };
+declare const own: Element;
+void own;`,
+      template: `<svelte:element this="div" {@attach (element) => { void element.tagName.trim(); }} /><div {@attach (element) => { void element.offsetWidth; }}></div>`,
+      errors: [],
+    },
   ] as {
     name: string;
     componentSource?: string;
+    script?: string;
     template: string;
     errors: number[];
   }[]) {
     it(name, () => {
       const diagnostics = realResolutionDiagnostics(
         componentSource ?? component,
-        "",
+        script ?? "",
         { template, compilerOptions },
       );
       assert.deepStrictEqual(

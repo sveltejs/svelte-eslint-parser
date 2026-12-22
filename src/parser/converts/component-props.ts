@@ -74,14 +74,46 @@ function getStaticValueType(
   return null;
 }
 
+/**
+ * What `<svelte:component this={…}>` renders, when `typeof` can name it: a
+ * variable or a dotted path such as `icons.Close`.
+ */
+export function getDynamicComponentName(
+  element: SvelteElement,
+  ctx: Context,
+): string | null {
+  const node = ctx.elements.get(element)!;
+  if (node.name !== "svelte:component" || !("expression" in node)) {
+    return null;
+  }
+  return getPath(node.expression);
+
+  function getPath(expression: ESTree.Node | undefined): string | null {
+    if (expression?.type === "Identifier") {
+      return expression.name;
+    }
+    if (
+      expression?.type !== "MemberExpression" ||
+      expression.computed ||
+      expression.optional ||
+      expression.property.type !== "Identifier"
+    ) {
+      return null;
+    }
+    const object = getPath(expression.object);
+    return object && `${object}.${expression.property.name}`;
+  }
+}
+
 /** Props type the component declares, before anything passed to it. */
 function getDeclaredPropsType(element: SvelteElement, ctx: Context): string {
-  const elementName = ctx.elements.get(element)!.name;
+  const elementName =
+    getDynamicComponentName(element, ctx) ?? ctx.elements.get(element)!.name;
   // Svelte 3/4 ComponentProps takes an instance, while Svelte 5 also accepts
   // the component function. Extract the legacy constructor instance without
   // relying on a locally shadowable utility type such as InstanceType.
   return svelteVersion.gte(5)
-    ? `import('svelte').ComponentProps<typeof ${elementName}>`
+    ? `import('svelte').ComponentProps<typeof ${elementName}${element.kind === "special" ? " & {}" : ""}>`
     : `(typeof ${elementName} extends new (...args: any[]) => (infer C extends import('svelte').SvelteComponent) ? import('svelte').ComponentProps<C> : never)`;
 }
 

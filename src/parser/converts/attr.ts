@@ -28,7 +28,10 @@ import type { Context } from "../../context/index.js";
 import type * as SvAST from "../svelte-ast-types.js";
 import type * as Compiler from "../svelte-ast-types-for-v5.js";
 import { getWithLoc, indexOf } from "./common.js";
-import { getComponentPropsType } from "./component-props.js";
+import {
+  getComponentPropsType,
+  getDynamicComponentName,
+} from "./component-props.js";
 import { convertMustacheTag } from "./mustache.js";
 import { convertTextToLiteral } from "./text.js";
 import { ParseError } from "../../errors.js";
@@ -436,17 +439,23 @@ function buildAttachmentType(
   ) {
     return null;
   }
-  if (element.kind === "component") {
+  if (
+    element.kind === "component" ||
+    getDynamicComponentName(element, ctx) != null
+  ) {
     const componentPropsType = getComponentPropsType(element, ctx);
     return `(${componentPropsType} extends infer MEMBER?(MEMBER extends unknown?symbol extends keyof MEMBER?MEMBER[symbol]:never:never) extends infer ATTACHMENT?[ATTACHMENT] extends [never]?any:ATTACHMENT:never:never)`;
   }
   const name = ctx.elements.get(element)!.name;
-  const elementType =
-    element.kind === "html" || isTypedSpecialElement(element, ctx)
-      ? `import('svelte/elements').SvelteHTMLElements['${name}']`
-      : // `svelte:element` renders a tag known only at runtime.
-        "import('svelte/elements').HTMLAttributes<Element>";
-  return `(${elementType} extends infer ATTRS?symbol extends keyof ATTRS?ATTRS[symbol]:import('svelte/attachments').Attachment<Element>:never)`;
+  if (name === "svelte:element") {
+    // It renders a tag known only at runtime.
+    return "import('svelte/elements').HTMLAttributes<globalThis.Element>[symbol]";
+  }
+  if (element.kind !== "html" && !isTypedSpecialElement(element, ctx)) {
+    return null;
+  }
+  // `svelte/elements` declares no attachment on SVG elements.
+  return `(import('svelte/elements').SvelteHTMLElements['${name}'] extends infer ATTRS?symbol extends keyof ATTRS?ATTRS[symbol]:import('svelte/attachments').Attachment<${buildTagElementType(name)}>:never)`;
 }
 
 /** Convert for Binding Directive */
@@ -582,8 +591,14 @@ function buildBindThisType(
   if (element.kind === "special") {
     return name === "svelte:element" ? "Element" : null;
   }
+  return buildTagElementType(name);
+}
+
+/** DOM type of the element a tag name creates. */
+function buildTagElementType(name: string): string {
   const tag = JSON.stringify(name);
-  return `(${tag} extends infer K ? K extends keyof HTMLElementTagNameMap ? HTMLElementTagNameMap[K] : K extends keyof SVGElementTagNameMap ? SVGElementTagNameMap[K] : Element : never)`;
+  // `globalThis` because the component may declare its own `Element` type.
+  return `(${tag} extends infer K ? K extends keyof HTMLElementTagNameMap ? HTMLElementTagNameMap[K] : K extends keyof SVGElementTagNameMap ? SVGElementTagNameMap[K] : globalThis.Element : never)`;
 }
 
 /**
