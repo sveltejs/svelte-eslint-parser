@@ -935,13 +935,14 @@ function getDerivedWrapper(
 ): DerivedWrapper {
   let hasAwait = false;
   let hasFunctionBinding = false;
-  let hasUntypedCallback = false;
   visit(derivedCall.arguments[0], null, { inFunction: false, inArrow: false });
   return {
     async: hasAwait,
     arrow:
       hasFunctionBinding ||
-      (hasUntypedCallback && hasContextualType(derivedCall, result, jsDocCode)),
+      // The contextual type also keeps a tuple or a literal type from widening,
+      // such as `$derived([a, 1]) satisfies [string, number]`.
+      hasContextualType(derivedCall, result, jsDocCode),
   };
 
   /** Look for the syntax that depends on the code around the argument. */
@@ -966,12 +967,6 @@ function getDerivedWrapper(
       node.type === "FunctionDeclaration" ||
       node.type === "ArrowFunctionExpression"
     ) {
-      hasUntypedCallback ||=
-        node.params.some(
-          (param) => !("typeAnnotation" in param && param.typeAnnotation),
-        ) ||
-        // e.g. `function () { return this.a }`
-        (node.type === "FunctionExpression" && !hasThisParameter(node));
       if (node.type === "ArrowFunctionExpression") inArrow = true;
       else inFunction = true;
     } else if (
@@ -1002,12 +997,6 @@ function getDerivedWrapper(
         !(parent.type === "Property" && parent.shorthand))
     );
   }
-}
-
-/** Checks whether the function has a `this` parameter. e.g. `function (this: Date) {}` */
-function hasThisParameter(node: TSESTree.FunctionExpression): boolean {
-  const param = node.params[0];
-  return param?.type === "Identifier" && param.name === "this";
 }
 
 /** Checks whether the types around the given `$derived(...)` call can give a type to its argument. */
@@ -1376,7 +1365,7 @@ function hasJSDocCast(
       RE_OPEN_PARENTHESES.test(between) &&
       comment.type === "Block" &&
       comment.value.startsWith("*") &&
-      RE_JSDOC_TYPE_TAG.test(comment.value)
+      RE_JSDOC_CONTEXTUAL_TYPE_TAG.test(comment.value)
     );
   }
   return false;
@@ -1755,7 +1744,7 @@ function transformForReactiveStatement(
  * The hoisted function resets the narrowing of all variables.
  *
  * With `wrapper.arrow`, transform to `$derived(fn(() => (expr)))`.
- * This keeps `super`, `arguments` and the contextual type of `expr`,
+ * This keeps `super`, `arguments` and the contextual type of `expr`, so it is used when there is a contextual type,
  * but it does not reset the narrowing of variables that are not assigned later.
  *
  * With `wrapper.async`, the inner function is async and its result is awaited.

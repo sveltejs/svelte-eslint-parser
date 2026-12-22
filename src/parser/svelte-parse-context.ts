@@ -42,7 +42,8 @@ function getReactiveDeclarationNames(
       statement.label.name !== "$" ||
       statement.body.type !== "ExpressionStatement" ||
       statement.body.expression.type !== "AssignmentExpression" ||
-      !isInRange(statement, instanceScriptRange)
+      // Not the statement, which can include the `;` added after the script.
+      !isInRange(statement.body.expression.left, instanceScriptRange)
     ) {
       continue;
     }
@@ -194,6 +195,8 @@ function isStoreSubscription(
   name: string,
   topScope: Scope.Scope,
   scriptRanges: ScriptRanges,
+  /** See `getReactiveDeclarationNames()`. */
+  reactiveNames: ReadonlySet<string>,
   /** The names being checked, so that `const state = $state.x()` with a `$state` store does not loop. */
   checking = new Set<string>(),
 ): boolean {
@@ -211,9 +214,7 @@ function isStoreSubscription(
     );
   if (!def) {
     // e.g. `$: state = writable(0)`
-    return getReactiveDeclarationNames(topScope, scriptRanges.instance).has(
-      name.slice(1),
-    );
+    return reactiveNames.has(name.slice(1));
   }
   // `import { derived } from 'svelte/store'` does not make `$derived` a store.
   if (
@@ -236,6 +237,7 @@ function isStoreSubscription(
               rune,
               topScope,
               scriptRanges,
+              reactiveNames,
               new Set([...checking, name]),
             ),
     ) ||
@@ -260,8 +262,8 @@ function isPropsCall(node: ESTree.Node | null | undefined): boolean {
 export function getStoreReferencesNamedLikeRunes(
   scopeManager: ScopeManager,
   scriptRanges: ScriptRanges,
+  names = getStoreNamesLikeRunes(scopeManager, scriptRanges),
 ): Set<Scope.Reference> {
-  const names = getStoreNamesLikeRunes(scopeManager, scriptRanges);
   return new Set(
     scopeManager.globalScope!.through.filter(
       ({ identifier }) =>
@@ -279,9 +281,13 @@ function getStoreNamesLikeRunes(
   const topScope =
     scopeManager.scopes.find((scope) => scope.type === "module") ??
     scopeManager.globalScope!;
+  const reactiveNames = getReactiveDeclarationNames(
+    topScope,
+    scriptRanges.instance,
+  );
   return new Set(
     runeSymbols.filter((name) =>
-      isStoreSubscription(name, topScope, scriptRanges),
+      isStoreSubscription(name, topScope, scriptRanges, reactiveNames),
     ),
   );
 }
@@ -302,11 +308,12 @@ export function classifyStoresNamedLikeRunes(
   mixedReferences: Set<Scope.Reference>;
   mixedJSDocTypeQueries: JSDocTypeQuery[];
 } {
+  const storeNames = getStoreNamesLikeRunes(scopeManager, scriptRanges);
   const storeReferences = getStoreReferencesNamedLikeRunes(
     scopeManager,
     scriptRanges,
+    storeNames,
   );
-  const storeNames = getStoreNamesLikeRunes(scopeManager, scriptRanges);
   const storeJSDocTypeQueries = jsDocTypeQueries.filter(
     (query) =>
       storeNames.has(query.name) && !isInRange(query, scriptRanges.module),

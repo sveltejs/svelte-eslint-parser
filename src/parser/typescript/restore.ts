@@ -291,7 +291,7 @@ function restoreIdentifierNames(
   // e.g. `@param {typeof $state$_store1} a` in JSDoc
   for (const comment of result.ast.comments || []) {
     for (const [newName, originalName] of renamedIdentifiers) {
-      comment.value = comment.value.replaceAll(newName, originalName);
+      comment.value = comment.value.split(newName).join(originalName);
     }
   }
 }
