@@ -44,6 +44,84 @@ export function loadNewestModule<T>(module: string): T {
 }
 
 /**
+ * Load every copy of `module` that the linter, the cwd and this package
+ * reach, directly or through one of `users`. A user can be a package that
+ * depends on another user, e.g. `typescript-eslint` on `@typescript-eslint/parser`.
+ * Each copy is loaded once. A copy that fails to load is left out.
+ * With `onlyFrom`, load only the copies that this user reaches.
+ */
+export function loadModuleCopies<T>(
+  module: string,
+  users: string[],
+  onlyFrom?: string,
+): T[] {
+  const requires: NodeJS.Require[] = [];
+  const requiresOfOnlyFrom: NodeJS.Require[] = [];
+  const seenRequires = new Set<string>();
+
+  function addRequire(key: string, create: () => NodeJS.Require | null) {
+    if (seenRequires.has(key)) return;
+    seenRequires.add(key);
+    const require = create();
+    if (require) requires.push(require);
+  }
+
+  function addUser(user: string, pkgPath: string) {
+    addRequire(pkgPath, () => {
+      const require = createRequire(pkgPath);
+      if (user === onlyFrom) requiresOfOnlyFrom.push(require);
+      return require;
+    });
+  }
+
+  addRequire("linter", getRequireFromLinter);
+  addRequire("cwd", getRequireFromCwd);
+  addRequire(import.meta.url, () => createRequire(import.meta.url));
+  // A config can load a user that none of the above reaches, e.g. the
+  // `typescript-eslint` of a workspace package when ESLint runs at the root.
+  for (const filePath of Object.keys(
+    createRequire(import.meta.url).cache ?? {},
+  )) {
+    for (const user of users) {
+      const folder = `${path.sep}node_modules${path.sep}${user.split("/").join(path.sep)}${path.sep}`;
+      const index = filePath.lastIndexOf(folder);
+      if (index !== -1) {
+        addUser(
+          user,
+          `${filePath.slice(0, index + folder.length)}package.json`,
+        );
+      }
+    }
+  }
+  // `requires` grows while it is walked, so users of users are reached too.
+  for (let index = 0; index < requires.length; index++) {
+    for (const user of users) {
+      let pkgPath: string;
+      try {
+        pkgPath = requires[index].resolve(`${user}/package.json`);
+      } catch {
+        continue;
+      }
+      addUser(user, pkgPath);
+    }
+  }
+
+  const copies: T[] = [];
+  const seenCopies = new Set<string>();
+  for (const require of onlyFrom == null ? requires : requiresOfOnlyFrom) {
+    try {
+      const resolved = require.resolve(module);
+      if (seenCopies.has(resolved)) continue;
+      seenCopies.add(resolved);
+      copies.push(require(resolved));
+    } catch {
+      // Not reachable from here, or fails to load.
+    }
+  }
+  return copies;
+}
+
+/**
  * Get NodeJS.Require from Linter
  */
 function getRequireFromLinter(): NodeJS.Require | null {
@@ -55,7 +133,9 @@ function getRequireFromLinter(): NodeJS.Require | null {
     );
     if (linterPathFromRequire) {
       try {
-        cachedRequires.fromLinter = createRequire(linterPathFromRequire);
+        return (cachedRequires.fromLinter = createRequire(
+          linterPathFromRequire,
+        ));
       } catch {
         // ignore
       }

@@ -6,7 +6,7 @@ import type { NormalizedParserOptions } from "./parser/parser-options.js";
 import { normalizeParserOptions } from "./parser/parser-options.js";
 import { getParserForLang } from "./parser/resolve-parser.js";
 import { svelteToVirtualTypeScript } from "./parser/svelte-to-virtual-ts.js";
-import { loadNewestModule } from "./utils/cjs-module.js";
+import { loadModuleCopies, loadNewestModule } from "./utils/cjs-module.js";
 
 /**
  * Experimental hook that intercepts `ts.sys.readFile` and returns virtual
@@ -65,6 +65,9 @@ const SVELTE_COMPANION_SUFFIX = ".svelte.ts";
 // fallbacks after the original target makes it resolve like a relative
 // `./X.svelte` import, while a real `X.d.svelte.ts` still wins. Each field's
 // subpath keys start with its own prefix.
+// The names a `project` tsconfig file usually has.
+const TSCONFIG_FILE = /^[jt]sconfig\b.*\.json$/iu;
+
 const SUBPATH_FIELDS = [
   ["imports", "#"],
   ["exports", "."],
@@ -101,8 +104,7 @@ const patchedProjectServicePrototypes = new WeakSet();
 // Project services typescript-eslint has used, seen through `openClientFile`.
 const projectServices = new Set<ProjectServiceLike>();
 let activeParserOptions: NormalizedParserOptions | null = null;
-let fallbackParserOptions: NormalizedParserOptions | null | undefined =
-  undefined;
+let fallbackParserOptions: NormalizedParserOptions[] | undefined = undefined;
 let installed = false;
 let needsParseTimeRescan = false;
 let parserOptionsInspected = false;
@@ -533,22 +535,36 @@ function readUtf8(filePath: string): string | null {
   }
 }
 
-/** Fallback options for translations requested before the first `.svelte` parse. */
-function getFallbackParserOptions(): NormalizedParserOptions | null {
+/**
+ * Fallback options for translations requested before the first `.svelte`
+ * parse, one for each parser copy, the newest directly reachable one first.
+ */
+function getFallbackParserOptions(): NormalizedParserOptions[] {
   if (fallbackParserOptions !== undefined) return fallbackParserOptions;
+  const parsers: unknown[] = [];
   try {
-    fallbackParserOptions = normalizeParserOptions({
-      parser: loadNewestModule("@typescript-eslint/parser"),
-    });
+    parsers.push(loadNewestModule("@typescript-eslint/parser"));
   } catch {
-    fallbackParserOptions = null;
+    // The parser may only be reachable through `typescript-eslint`.
   }
+  // A copy may fail to parse what another one parses, e.g. with an older
+  // TypeScript.
+  for (const parser of loadModuleCopies("@typescript-eslint/parser", [
+    "typescript-eslint",
+  ])) {
+    if (!parsers.includes(parser)) parsers.push(parser);
+  }
+  fallbackParserOptions = parsers.map((parser) =>
+    normalizeParserOptions({ parser }),
+  );
   return fallbackParserOptions;
 }
 
 function translateOnDemand(filePath: string): string | null {
-  const parserOptions = activeParserOptions ?? getFallbackParserOptions();
-  if (!parserOptions) return null;
+  const parserOptionsList = activeParserOptions
+    ? [activeParserOptions]
+    : getFallbackParserOptions();
+  if (!parserOptionsList.length) return null;
   const provisional = activeParserOptions === null;
 
   const mtimeMs = statMtimeMs(filePath);
@@ -564,11 +580,15 @@ function translateOnDemand(filePath: string): string | null {
     return null;
   }
 
-  const virtualCode = svelteToVirtualTypeScript(
-    filePath,
-    svelteSource,
-    parserOptions,
-  );
+  let virtualCode: string | null = null;
+  for (const parserOptions of parserOptionsList) {
+    virtualCode = svelteToVirtualTypeScript(
+      filePath,
+      svelteSource,
+      parserOptions,
+    );
+    if (virtualCode !== null) break;
+  }
   // Store the outcome — including `null` — to negative-cache failed translations.
   translations.set(key, { mtimeMs, virtualCode, provisional });
   return virtualCode;
@@ -606,10 +626,119 @@ export function usesOwnTranslationParser(
  * `ts.sys` call two or three frames above this file's frames, so look there.
  * Only called for `package.json`, `.svelte` and companion paths.
  */
-function isCalledByOwnTranslationParser(): boolean {
-  return captureCallerFiles().some(
+function isCalledByOwnTranslationParser(
+  callers = captureCallerFiles(),
+): boolean {
+  return callers.some(
     (file) => getPackageName(file) === OWN_TRANSLATION_PARSER,
   );
+}
+
+// The files of typescript-estree that create its `project` watch programs, in
+// its versions 6 and later, and before.
+const WATCH_PROGRAM_FILES = [
+  "getWatchProgramsForProjects.js",
+  "createWatchProgram.js",
+].map((name) => path.join("typescript-estree", "dist", "create-program", name));
+// The companions each copy of typescript-estree has read into its watch
+// programs, with the code it last read or was told about, by the folder of
+// that copy. Keys come from `fileKey`.
+const watchProgramReads = new Map<string, Map<string, string>>();
+// The tsconfig files each copy of typescript-estree has read, by its folder.
+const watchProgramConfigs = new Map<string, Set<string>>();
+
+/** The folder of the copy of typescript-estree whose watch program calls `ts.sys`, or `null`. */
+function getWatchProgramCopy(callers: string[]): string | null {
+  for (const file of callers) {
+    for (const watchProgramFile of WATCH_PROGRAM_FILES) {
+      if (file.endsWith(watchProgramFile)) {
+        return `${file.slice(0, -watchProgramFile.length)}typescript-estree`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * The copies of typescript-estree, other than `ownCopy`, whose watch programs
+ * read an older code of the companion of `sveltePath`, with the tsconfig files
+ * they have read. They are then counted as told about `code`.
+ *
+ * A component linted with one copy of `@typescript-eslint/parser` only tells
+ * the watch programs of its own copy. Another copy, such as the one of an app
+ * that imports a component of a library, keeps the old code.
+ */
+export function getWatchProgramCopiesToRefresh(
+  sveltePath: string,
+  code: string,
+  ownCopy: string | null,
+): { copy: string; configs: string[] }[] {
+  const reads = watchProgramReads.get(fileKey(sveltePath));
+  if (!reads) return [];
+  const copies: { copy: string; configs: string[] }[] = [];
+  for (const [copy, read] of reads) {
+    if (read === code || copy === ownCopy) continue;
+    reads.set(copy, code);
+    copies.push({ copy, configs: [...(watchProgramConfigs.get(copy) ?? [])] });
+  }
+  return copies;
+}
+
+const parserCopies = new WeakMap<object, string | null>();
+
+/** The folder of the copy of typescript-estree that `parser` uses, or `null` when unknown. */
+export function getTypeScriptEstreeCopy(parser: unknown): string | null {
+  if (!parser || typeof parser !== "object") return null;
+  const known = parserCopies.get(parser);
+  if (known !== undefined) return known;
+  let copy: string | null = null;
+  // The parser of `typescript-eslint` is a new object with the same function.
+  const parseForESLint = (parser as { parseForESLint?: unknown })
+    .parseForESLint;
+  const cache = createRequire(import.meta.url).cache ?? {};
+  for (const [file, cached] of Object.entries(cache)) {
+    const exports: unknown = cached?.exports;
+    if (
+      exports !== parser &&
+      (typeof parseForESLint !== "function" ||
+        (exports as { parseForESLint?: unknown } | undefined)
+          ?.parseForESLint !== parseForESLint)
+    ) {
+      continue;
+    }
+    try {
+      const entry = createRequire(file).resolve(
+        "@typescript-eslint/typescript-estree",
+      );
+      const folder = `${path.sep}typescript-estree${path.sep}`;
+      copy = entry.slice(0, entry.lastIndexOf(folder) + folder.length - 1);
+    } catch {
+      // Not typescript-eslint's parser.
+    }
+    break;
+  }
+  parserCopies.set(parser, copy);
+  return copy;
+}
+
+/** Remember what a watch program of a copy of typescript-estree has read. */
+function recordWatchProgramRead(
+  filePath: string,
+  callers: string[],
+  companionCode: string | null,
+): void {
+  const copy = getWatchProgramCopy(callers);
+  if (copy === null) return;
+  if (companionCode === null) {
+    const configs = watchProgramConfigs.get(copy);
+    if (configs) configs.add(filePath);
+    else watchProgramConfigs.set(copy, new Set([filePath]));
+    return;
+  }
+  const key = fileKey(filePath.slice(0, -".ts".length));
+  const reads = watchProgramReads.get(key);
+  if (reads) reads.set(copy, companionCode);
+  else watchProgramReads.set(key, new Map([[copy, companionCode]]));
 }
 
 // A frame without `Error.prepareStackTrace`: `at fn (file:1:2)` or `at file:1:2`.
@@ -689,8 +818,11 @@ function readPackageName(packageJsonPath: string): string | null {
 }
 
 /** The virtual code to serve for a probed `X.svelte.ts` path, or `null` to fall through. */
-function getServedCompanion(companionPath: string): string | null {
-  if (!isCalledByOwnTranslationParser()) {
+function getServedCompanion(
+  companionPath: string,
+  callers = captureCallerFiles(),
+): string | null {
+  if (!isCalledByOwnTranslationParser(callers)) {
     return translateCompanion(companionPath);
   }
   // A real module still hides the component from that parser's `X.svelte.tsx`.
@@ -726,8 +858,10 @@ function patchTsSys(sys: TsLike["sys"]): void {
         const virtual = translateOnDemand(filePath);
         if (virtual !== null) return virtual;
       } else if (filePath.endsWith(SVELTE_COMPANION_SUFFIX)) {
-        const virtual = getServedCompanion(filePath);
+        const callers = captureCallerFiles();
+        const virtual = getServedCompanion(filePath, callers);
         if (virtual !== null) {
+          recordWatchProgramRead(filePath, callers, virtual);
           svelteReadFileCount++;
           const key = fileKey(filePath.slice(0, -".ts".length));
           const served = servedCompanions.get(key);
@@ -735,6 +869,8 @@ function patchTsSys(sys: TsLike["sys"]): void {
           else servedCompanions.set(key, new Set([virtual]));
           return virtual;
         }
+      } else if (TSCONFIG_FILE.test(path.basename(filePath))) {
+        recordWatchProgramRead(filePath, captureCallerFiles(), null);
       } else if (path.basename(filePath) === "package.json") {
         // This is also what `import pkg from "./package.json"` sees under
         // `resolveJsonModule`, so its type gains the added entries. Harmless.
@@ -809,20 +945,41 @@ function patchProjectService(proto: ProjectServiceLike | undefined): void {
   };
 }
 
+// Packages that load the TypeScript that typescript-eslint runs on.
+const TYPESCRIPT_USERS = [
+  "typescript-eslint",
+  "@typescript-eslint/parser",
+  "@typescript-eslint/typescript-estree",
+  "@typescript-eslint/project-service",
+];
+
 /**
- * Force-load the project's TypeScript so it lands in `require.cache`. The
- * patch then happens through `patchAllLoadedTypeScripts`; no need to capture
- * the returned module ourselves.
+ * Load and patch every copy of TypeScript that typescript-eslint may use,
+ * before the first file is parsed. The newest copy is not enough: the
+ * linter, the cwd and typescript-eslint can each reach a different one, and a
+ * copy patched only at the first `.svelte` parse misses the `.ts` files
+ * parsed before it.
  */
-function ensureTypeScriptLoaded(): void {
-  try {
-    loadNewestModule<TsLike>("typescript");
-  } catch (e) {
+function loadAndPatchTypeScripts(): void {
+  const copies = loadModuleCopies<TsLike>("typescript", TYPESCRIPT_USERS);
+  if (copies.length === 0) {
     warn(
-      `failed to load 'typescript' from the project: ${
-        e instanceof Error ? e.message : String(e)
-      }. The hook has nothing to patch.`,
+      "failed to load 'typescript' from the project. The hook has nothing to patch.",
     );
+  }
+  // Project services use this entry point, with its own `sys` before TypeScript 5.3.
+  copies.push(
+    ...loadModuleCopies<TsLike>(
+      "typescript/lib/tsserverlibrary",
+      TYPESCRIPT_USERS,
+      "@typescript-eslint/project-service",
+    ),
+  );
+  // The path of a linked copy may not have a `typescript` folder, so do not
+  // leave these to `patchAllLoadedTypeScripts`.
+  for (const copy of copies) {
+    patchTsSys(copy?.sys);
+    patchProjectService(copy?.server?.ProjectService?.prototype);
   }
 }
 
@@ -849,7 +1006,7 @@ export function installTsSysHook(): void {
   // eslint-disable-next-line no-process-env -- intentional opt-in gate
   if (process.env[ENV_FLAG] !== "1") return;
 
-  ensureTypeScriptLoaded();
+  loadAndPatchTypeScripts();
   patchAllLoadedTypeScripts();
   installed = true;
   // Arm a one-shot rescan; see `rememberParserOptions`.
@@ -889,6 +1046,8 @@ export function _resetTranslationCacheForTesting(): void {
   servedCompanions.clear();
   ownTranslationReads.clear();
   ownLintedSources.clear();
+  watchProgramReads.clear();
+  watchProgramConfigs.clear();
   projectServices.clear();
   activeParserOptions = null;
   fallbackParserOptions = undefined;
