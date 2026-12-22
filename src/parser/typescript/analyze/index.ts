@@ -34,7 +34,7 @@ import {
 export type AnalyzeTypeScriptContext = {
   slots: Set<SvelteHTMLElement>;
   /** The events the template forwards. The value is `true` if only DOM elements forward it. */
-  forwardedEvents: ReadonlyMap<string, boolean>;
+  forwardedEvents: ReadonlyMap<string, ReadonlySet<string | null>>;
   svelteParseContext: SvelteParseContext;
   /** Source range of the instance `<script>` content; the virtual code concatenates both scripts. */
   instanceScriptRange?: [number, number] | null;

@@ -43,7 +43,7 @@ export function appendComponentDefaultExport(
   svelteParseContext: SvelteParseContext,
   instanceScriptRange: [number, number] | null,
   generics: InstanceGenerics | null,
-  forwardedEvents: ReadonlyMap<string, boolean>,
+  forwardedEvents: ReadonlyMap<string, ReadonlySet<string | null>>,
 ): void {
   if (hasDefaultExport(result.ast)) {
     return;
@@ -238,7 +238,7 @@ export function appendComponentDefaultExport(
  * `any` instead of an error.
  */
 function getDefaultEventsType(
-  forwardedEvents: ReadonlyMap<string, boolean>,
+  forwardedEvents: ReadonlyMap<string, ReadonlySet<string | null>>,
 ): string {
   const parts = [
     "{ [evt: string]: typeof globalThis extends { CustomEvent: { prototype: infer E } } ? E : any }",
@@ -246,17 +246,43 @@ function getDefaultEventsType(
   if (forwardedEvents.size) {
     // The component passes on the original event. As in svelte2tsx, its type is
     // added to the one for any name.
-    const members = [...forwardedEvents].map(([name, native]) => {
-      const key = JSON.stringify(name);
-      const handler = JSON.stringify(`on${name}`);
-      // The `onerror` handler can also get a string.
-      return native && name !== "error"
-        ? `${key}: typeof globalThis extends { HTMLElement: { prototype: { ${handler}: infer H } } } ? H extends (e: infer E) => any ? E : never : any`
-        : `${key}: any`;
+    const members = [...forwardedEvents].map(([name, targets]) => {
+      const types = targets.has(null)
+        ? ["any"]
+        : [...targets].map((target) => getDomEventType(name, target!));
+      return `${JSON.stringify(name)}: ${types.join(" | ")}`;
     });
     parts.push(`{ ${members.join("; ")} }`);
   }
   return parts.join(" & ");
+}
+
+// The DOM events that have no `on*` handler property, or whose handler takes
+// more than the event, with their event interface.
+const DOM_EVENTS_WITHOUT_HANDLER = new Map([
+  ["compositionend", "CompositionEvent"],
+  ["compositionstart", "CompositionEvent"],
+  ["compositionupdate", "CompositionEvent"],
+  ["focusin", "FocusEvent"],
+  ["focusout", "FocusEvent"],
+  ["DOMContentLoaded", "Event"],
+  // The `onerror` handler can also get a string.
+  ["error", "ErrorEvent"],
+]);
+
+/**
+ * The type of the `name` event of the DOM interface `target`. The event maps
+ * are types, which a project without the DOM types lacks, so read the type of
+ * its handler property from `globalThis` instead, or `any` without one.
+ */
+function getDomEventType(name: string, target: string): string {
+  const eventInterface = DOM_EVENTS_WITHOUT_HANDLER.get(name);
+  if (eventInterface) {
+    return `(typeof globalThis extends { ${eventInterface}: { prototype: infer E } } ? E : any)`;
+  }
+  // Some handlers, such as `ontouchstart`, are optional.
+  const handler = JSON.stringify(`on${name}`);
+  return `(typeof globalThis extends { ${target}: { prototype: infer P } } ? P extends { ${handler}?: infer H } ? NonNullable<H> extends (e: infer E) => any ? E : any : any : any)`;
 }
 
 /**

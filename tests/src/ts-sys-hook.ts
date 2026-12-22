@@ -1523,9 +1523,40 @@ void key; void event; void notAny; void click; void done; void myEvent; void oth
     );
   });
 
+  it("keeps the type of a DOM event without a handler property or from a special element", () => {
+    const diagnostics = typeCheckConsumer(
+      `<script lang="ts">export let value: string;</script>
+<input {value} on:touchstart on:focusin on:compositionend on:error />
+<svelte:window on:keydown />
+<svelte:body on:keyup />`,
+      `type E = import("svelte").ComponentEvents<Foo>;
+type IsAny<T> = 0 extends 1 & T ? true : false;
+declare const touch: E["touchstart"];
+declare const focus: E["focusin"];
+declare const composition: E["compositionend"];
+declare const error: E["error"];
+declare const keydown: E["keydown"];
+declare const keyup: E["keyup"];
+const touches: TouchList = touch.touches;
+const related: EventTarget | null = focus.relatedTarget;
+const data: string = composition.data;
+const message: string = error.message;
+const key: string = keydown.key;
+const upKey: string = keyup.key;
+const notAny: [IsAny<E["touchstart"]>, IsAny<E["focusin"]>, IsAny<E["compositionend"]>, IsAny<E["error"]>, IsAny<E["keydown"]>, IsAny<E["keyup"]>] = [false, false, false, false, false, false];
+void touches; void related; void data; void message; void key; void upKey; void notAny;`,
+    );
+    assert.deepStrictEqual(
+      diagnostics.map((d) =>
+        ts.flattenDiagnosticMessageText(d.messageText, " "),
+      ),
+      [],
+    );
+  });
+
   it("adds no type error in a project without the DOM types", () => {
     const code = translate(
-      '<script lang="ts">export let value: string;</script><input {value} on:keydown />',
+      '<script lang="ts">export let value: string;</script><input {value} on:keydown on:touchstart on:focusin /><svelte:window on:keyup />',
     );
     const events =
       /SvelteComponent(?:Typed)?<.*?, (\{ \[evt.*?\}), \{ \[key: string\]: any \}>/u.exec(
@@ -1538,7 +1569,7 @@ void key; void event; void notAny; void click; void done; void myEvent; void oth
       name === fileName
         ? ts.createSourceFile(
             name,
-            `export type E = ${events}; export const e: E["keydown"] = 1;`,
+            `export type E = ${events}; export const e: [E["keydown"], E["touchstart"], E["focusin"], E["keyup"]] = [1, 1, 1, 1];`,
             ts.ScriptTarget.Latest,
           )
         : getSourceFile(name, ...args);
