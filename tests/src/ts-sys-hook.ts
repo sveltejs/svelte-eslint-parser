@@ -4223,6 +4223,23 @@ describeSvelte5("event attributes typed from `svelte/elements`", () => {
   }
 }
 import type { HTMLAttributes } from "svelte/elements";`;
+  const openCustomElement = `import type {} from "svelte/elements";
+declare module "svelte/elements" {
+  interface SvelteHTMLElements {
+    "my-element": {
+      [key: string]: any;
+      "on:my-event"?: (event: CustomEvent<{ id: number }>) => void;
+    };
+  }
+}`;
+  const unionCustomElement = `import type {} from "svelte/elements";
+declare module "svelte/elements" {
+  interface SvelteHTMLElements {
+    "my-element":
+      | { mode: "picker"; onpick?: (event: CustomEvent<{ id: number }>) => void }
+      | { mode: "viewer" };
+  }
+}`;
   for (const { name, script, template, errors } of [
     {
       name: "types a handler on `svelte:window`",
@@ -4265,6 +4282,50 @@ import type { HTMLAttributes } from "svelte/elements";`;
       script: customElement,
       template: `<my-element onmy-event={(event) => event.detail.id.trim()}></my-element>`,
       errors: [2339],
+    },
+    {
+      name: "keeps the native event of `on:` directives on `svelte:window`",
+      template: `<svelte:window on:keydown={(event) => event.key.trim()} on:error={(event) => event.message.trim()} />`,
+      errors: [],
+    },
+    {
+      name: "prefers a declared `on:` handler to an index signature",
+      script: openCustomElement,
+      template: `<my-element onmy-event={(event) => event.detail.id.toFixed()}></my-element>`,
+      errors: [],
+    },
+    {
+      name: "rejects misuse of a declared `on:` handler next to an index signature",
+      script: openCustomElement,
+      template: `<my-element onmy-event={(event) => event.detail.id.trim()}></my-element>`,
+      errors: [2339],
+    },
+    {
+      name: "types a handler only one member of an attribute union declares",
+      script: unionCustomElement,
+      template: `<my-element mode="picker" onpick={(event) => event.detail.id.toFixed()}></my-element>`,
+      errors: [],
+    },
+    {
+      name: "rejects misuse of a handler only one member of an attribute union declares",
+      script: unionCustomElement,
+      template: `<my-element mode="picker" onpick={(event) => event.detail.id.trim()}></my-element>`,
+      errors: [2339],
+    },
+    {
+      name: "types a capture handler from the plain event attribute",
+      template: `<svelte:window onstoragecapture={(event) => event.key?.trim()} />`,
+      errors: [],
+    },
+    {
+      name: "rejects misuse of a capture handler typed from the plain event attribute",
+      template: `<svelte:window onstoragecapture={(event) => event.key?.toFixed()} />`,
+      errors: [2551],
+    },
+    {
+      name: "does not take `gotpointercapture` for a capture handler",
+      template: `<div ongotpointercapture={(event) => event.pointerId.toFixed()}></div>`,
+      errors: [],
     },
   ] as {
     name: string;
