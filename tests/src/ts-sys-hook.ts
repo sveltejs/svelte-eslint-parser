@@ -128,10 +128,13 @@ function withoutHookWarnings<T>(body: () => T): T {
   return interceptHookWarnings(body).result;
 }
 
+const DEFAULT_EVENTS_TYPE =
+  "{ [evt: string]: typeof globalThis extends { CustomEvent: { prototype: infer E } } ? E : any }";
+
 /** Mirrors `componentTypeText` in the parser. */
 function expectedComponentTypeText(
   props: string,
-  events = "{ [key: string]: any }",
+  events = DEFAULT_EVENTS_TYPE,
   slots = "{ [key: string]: any }",
   exports: string | null = null,
 ): { value: string; type: string } {
@@ -162,7 +165,7 @@ function expectedComponentTypeText(
 function assertComponentExport(
   code: string,
   props: string,
-  events = "{ [key: string]: any }",
+  events = DEFAULT_EVENTS_TYPE,
   slots = "{ [key: string]: any }",
   exports: string | null = null,
 ): void {
@@ -1455,11 +1458,12 @@ describe("imported component prop types, legacy (end-to-end type check)", () => 
   export let value: string;
 </script>
 <p>{value}</p>`;
-    // Without `$$Events`, events stay permissive (`any`), but `ComponentEvents<Foo>`
-    // must still resolve rather than failing with "Foo refers to a value".
+    // Without `$$Events`, any event name is accepted as a `CustomEvent<any>`, as
+    // svelte2tsx gives, but `ComponentEvents<Foo>` must still resolve rather
+    // than failing with "Foo refers to a value".
     const diagnostics = typeCheckConsumer(
       legacyComponent,
-      `type E = import("svelte").ComponentEvents<Foo>;\nconst e: E["anything"] = 1;\nvoid e;`,
+      `type E = import("svelte").ComponentEvents<Foo>;\nconst e: E["anything"] = new CustomEvent("anything");\nvoid e;`,
     );
     assert.deepStrictEqual(
       diagnostics.map((d) => d.code),
@@ -1467,6 +1471,138 @@ describe("imported component prop types, legacy (end-to-end type check)", () => 
       `expected no diagnostics (events permissive, Foo usable as a type), got: ${diagnostics
         .map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"))
         .join("; ")}`,
+    );
+  });
+
+  it("types the events of a component without `$$Events` as `CustomEvent<any>`, not `any`", () => {
+    // An `on:foo` handler reads `ComponentEvents<Foo>["foo"]`. svelte2tsx gives
+    // a legacy component without `$$Events` a `CustomEvent<any>` there.
+    const diagnostics = typeCheckConsumer(
+      `<script lang="ts">\n  export let value: string;\n</script>\n<p>{value}</p>`,
+      `type E = import("svelte").ComponentEvents<Foo>;
+type IsAny<T> = 0 extends 1 & T ? true : false;
+const notAny: IsAny<E["foo"]> = false;
+const detail: E["foo"]["detail"] = 1;
+void notAny; void detail;`,
+    );
+    assert.deepStrictEqual(
+      diagnostics.map((d) =>
+        ts.flattenDiagnosticMessageText(d.messageText, " "),
+      ),
+      [],
+    );
+  });
+
+  it("keeps the type of a forwarded DOM event", () => {
+    const diagnostics = typeCheckConsumer(
+      `<script lang="ts">
+  import Child from "./Child.svelte";
+  type KeyboardEvent = never;
+  export let value: string;
+</script>
+<input {value} on:keydown on:click on:my-event />
+<Child on:click on:done />`,
+      `type E = import("svelte").ComponentEvents<Foo>;
+type IsAny<T> = 0 extends 1 & T ? true : false;
+declare const keydown: E["keydown"];
+const key: string = keydown.key;
+const event: KeyboardEvent = keydown;
+const notAny: IsAny<E["keydown"]> = false;
+// A child component can forward its own event.
+const click: IsAny<E["click"]> = true;
+const done: IsAny<E["done"]> = true;
+const myEvent: IsAny<E["my-event"]> = true;
+const other: IsAny<E["other"]> = false;
+void key; void event; void notAny; void click; void done; void myEvent; void other;`,
+    );
+    assert.deepStrictEqual(
+      diagnostics.map((d) =>
+        ts.flattenDiagnosticMessageText(d.messageText, " "),
+      ),
+      [],
+    );
+  });
+
+  it("keeps the type of a DOM event without a handler property or from a special element", () => {
+    const diagnostics = typeCheckConsumer(
+      `<script lang="ts">export let value: string;</script>
+<input {value} on:touchstart on:focusin on:compositionend on:error />
+<svelte:window on:keydown />
+<svelte:body on:keyup />`,
+      `type E = import("svelte").ComponentEvents<Foo>;
+type IsAny<T> = 0 extends 1 & T ? true : false;
+declare const touch: E["touchstart"];
+declare const focus: E["focusin"];
+declare const composition: E["compositionend"];
+declare const error: E["error"];
+declare const keydown: E["keydown"];
+declare const keyup: E["keyup"];
+const touches: TouchList = touch.touches;
+const related: EventTarget | null = focus.relatedTarget;
+const data: string = composition.data;
+const message: string = error.message;
+const key: string = keydown.key;
+const upKey: string = keyup.key;
+const notAny: [IsAny<E["touchstart"]>, IsAny<E["focusin"]>, IsAny<E["compositionend"]>, IsAny<E["error"]>, IsAny<E["keydown"]>, IsAny<E["keyup"]>] = [false, false, false, false, false, false];
+void touches; void related; void data; void message; void key; void upKey; void notAny;`,
+    );
+    assert.deepStrictEqual(
+      diagnostics.map((d) =>
+        ts.flattenDiagnosticMessageText(d.messageText, " "),
+      ),
+      [],
+    );
+  });
+
+  it("adds no type error in a project without the DOM types", () => {
+    const code = translate(
+      '<script lang="ts">export let value: string;</script><input {value} on:keydown on:touchstart on:focusin /><svelte:window on:keyup />',
+    );
+    const events =
+      /SvelteComponent(?:Typed)?<.*?, (\{ \[evt.*?\}), \{ \[key: string\]: any \}>/u.exec(
+        code,
+      )![1];
+    const fileName = path.resolve("no-dom.ts");
+    const host = ts.createCompilerHost({});
+    const getSourceFile = host.getSourceFile.bind(host);
+    host.getSourceFile = (name, ...args) =>
+      name === fileName
+        ? ts.createSourceFile(
+            name,
+            `export type E = ${events}; export const e: [E["keydown"], E["touchstart"], E["focusin"], E["keyup"]] = [1, 1, 1, 1];`,
+            ts.ScriptTarget.Latest,
+          )
+        : getSourceFile(name, ...args);
+    const program = ts.createProgram({
+      rootNames: [fileName],
+      options: {
+        strict: true,
+        lib: ["lib.es2022.d.ts"],
+        types: [],
+        noEmit: true,
+      },
+      host,
+    });
+    assert.deepStrictEqual(
+      ts
+        .getPreEmitDiagnostics(program)
+        .map((d) => ts.flattenDiagnosticMessageText(d.messageText, " ")),
+      [],
+    );
+  });
+
+  it("types those events as the global `CustomEvent` even with a local `CustomEvent` type", () => {
+    const diagnostics = typeCheckConsumer(
+      `<script lang="ts">type CustomEvent<T> = { mine: T }; export let value: string;</script>`,
+      `type E = import("svelte").ComponentEvents<Foo>;
+const good: E = { arbitrary: new CustomEvent("arbitrary") };
+void good;`,
+    );
+    assert.deepStrictEqual(
+      diagnostics.map((d) =>
+        ts.flattenDiagnosticMessageText(d.messageText, " "),
+      ),
+      [],
     );
   });
 
@@ -2746,7 +2882,7 @@ describe("component export adversarial regressions", () => {
       `<script lang="ts">type Record = never; export let value: string;</script>`,
       `
       type E = import("svelte").ComponentEvents<Foo>;
-      const good: E = { arbitrary: new Event("arbitrary") };
+      const good: E = { arbitrary: new CustomEvent("arbitrary") };
       void good;
     `,
     );

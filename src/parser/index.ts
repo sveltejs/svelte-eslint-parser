@@ -176,6 +176,7 @@ function parseAsSvelte(
           parserOptions,
           {
             slots: ctx.slots,
+            forwardedEvents: ctx.forwardedEvents,
             svelteParseContext,
             instanceScriptRange: getInstanceScriptRange(
               resultTemplate.svelteAst,
