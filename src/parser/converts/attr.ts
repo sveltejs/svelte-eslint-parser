@@ -295,7 +295,13 @@ function buildAttributeType(
       element.kind === "html" ||
       isTypedSpecialElement(element, ctx))
   ) {
-    return buildEventHandlerType(element, attrName.slice(2), ctx, attrName);
+    const name = attrName.slice(2);
+    return buildEventHandlerType(
+      element,
+      isCaptureEvent(name) ? name.slice(0, -"capture".length) : name,
+      ctx,
+      attrName,
+    );
   }
   if (element.type !== "SvelteElement" || element.kind !== "component") {
     return null;
@@ -331,6 +337,15 @@ function buildAttributeType(
   }) {
     return `${types.check} extends ${types.extends}?(${types.true}):(${types.false})`;
   }
+}
+
+/** Whether Svelte 5 listens to this event attribute in the capture phase. */
+function isCaptureEvent(name: string): boolean {
+  return (
+    name.endsWith("capture") &&
+    name !== "gotpointercapture" &&
+    name !== "lostpointercapture"
+  );
 }
 
 /** Special elements whose attributes `svelte/elements` declares. */
@@ -637,14 +652,14 @@ function buildEventHandlerType(
       }),
     })})=>void`;
   }
-  if (element.kind === "special" && !isTypedSpecialElement(element, ctx)) {
+  // An `on:` directive keeps the native event type on special elements.
+  if (element.kind === "special" && attributeName == null) {
     if (elementName === "svelte:component") return `(e:CustomEvent<any>)=>void`;
     return nativeEventHandlerType;
   }
-  const attrName = `on:${eventName}`;
   const svelteHTMLElementsType = "import('svelte/elements').SvelteHTMLElements";
   const legacyHandlerType = conditional({
-    check: `'${attrName}'`,
+    check: `'on:${eventName}'`,
     extends: "infer ATTR",
     true: conditional({
       check: `ATTR`,
@@ -660,9 +675,13 @@ function buildEventHandlerType(
     true: conditional({
       check: `EL`,
       extends: `keyof ${svelteHTMLElementsType}`,
-      // A Svelte 5 attribute such as `onkeydown`, `onclickcapture` or a custom
-      // element's `onmy-event` is declared under its own name.
-      true:
+      true: getHandlerAttributeNames().reduceRight(
+        (fallback, name) =>
+          declaredAttributeType(
+            `${svelteHTMLElementsType}[EL]`,
+            name,
+            fallback,
+          ),
         attributeName == null
           ? legacyHandlerType
           : conditional({
@@ -671,10 +690,56 @@ function buildEventHandlerType(
               true: `${svelteHTMLElementsType}[EL]['${attributeName}']`,
               false: legacyHandlerType,
             }),
+      ),
       false: nativeEventHandlerType,
     }),
     false: `never`,
   });
+
+  /**
+   * Names a Svelte 5 event attribute may be declared under, best match first:
+   * its own, such as `onkeydown` or a custom element's `onmy-event`, then the
+   * `on:` one. A capture attribute gets the same event as the plain one.
+   */
+  function getHandlerAttributeNames(): string[] {
+    if (attributeName == null) {
+      return [];
+    }
+    const names = [attributeName, `on:${attributeName.slice(2)}`];
+    if (isCaptureEvent(attributeName.slice(2))) {
+      names.push(`on${eventName}`, `on:${eventName}`);
+    }
+    return names;
+  }
+
+  /**
+   * Type of an attribute some member of the `attributes` union declares. An
+   * `any` one does not count: it is usually from an index signature, which
+   * would hide the other names.
+   */
+  function declaredAttributeType(
+    attributes: string,
+    name: string,
+    fallback: string,
+  ) {
+    const declared = conditional({
+      check: "MEMBER",
+      extends: "unknown",
+      true: conditional({
+        check: `'${name}'`,
+        extends: "keyof MEMBER",
+        true: conditional({
+          check: "unknown",
+          extends: `MEMBER['${name}']`,
+          true: "never",
+          false: `MEMBER['${name}']`,
+        }),
+        false: "never",
+      }),
+      false: "never",
+    });
+    return `(${attributes} extends infer MEMBER?(${declared}):never) extends infer HANDLER?([HANDLER] extends [never]?(${fallback}):HANDLER):never`;
+  }
 
   /** Generate `C extends E ? T : F` type. */
   function conditional(types: {
