@@ -1003,12 +1003,16 @@ export class ScriptLetContext {
   public addGenericPropsInference(
     componentName: string,
     method: string,
+    instanceMarker: string,
     entries: string[],
   ): string {
     const id = this.generateUniqueId("genericProps");
     // Reading the method through `infer` keeps it generic, and a component
-    // without it gets a stand-in returning `any` instead of a type error.
-    const callee = `(${componentName} as any as { m: typeof ${componentName} extends { ${method}: infer M } ? M : (props: unknown) => any }).m`;
+    // without it gets a stand-in returning `any` instead of a type error. So
+    // does `Foo<Row>`, whose type arguments are already given: only its last
+    // call signature is the generic one, which carries the marker.
+    const standIn = "(props: unknown) => any";
+    const callee = `(${componentName} as any as { m: typeof ${componentName} extends { ${method}: infer M; (internals: infer INTERNALS, ...rest: any): any } ? "${instanceMarker}" extends keyof INTERNALS ? ${standIn} : M : ${standIn} }).m`;
     this.appendScriptWithoutOffset(
       `const ${id} = ${callee}({${entries.join(",")}});`,
       this.currentScriptScopeKind,

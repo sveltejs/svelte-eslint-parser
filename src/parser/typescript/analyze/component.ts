@@ -14,6 +14,13 @@ import { svelteVersion } from "../../svelte-version.js";
  */
 export const GENERIC_PROPS_INFERENCE_KEY = "$$genericProps";
 
+/**
+ * Type-only optional key on the first parameter of a generic component's
+ * generic call signature. `typeof Foo` ends with the signature of `Component`,
+ * while `typeof Foo<Row>` keeps only the generic one, so it tells them apart.
+ */
+export const GENERIC_INSTANCE_MARKER_KEY = "$$genericInstance";
+
 /** The instance script's `generics` attribute and its type parameter names. */
 export type InstanceGenerics = {
   text: string;
@@ -168,7 +175,11 @@ export function appendComponentDefaultExport(
     // The generic call signature lets `typeof Foo<Row>` name an instance, as
     // svelte2tsx's component function does. It comes before the signature of
     // `Component`, which stays the last one for `ComponentProps<typeof Foo>`.
-    genericPropsMethod = `(<${generics.text}>(this: void, internals: import('svelte').ComponentInternals, props: ${instantiated}) => ReturnType<import('svelte').Component<${instantiated}${exportsType == null ? "" : `, ${exportsType}`}>>) & { ${GENERIC_PROPS_INFERENCE_KEY}<${generics.text}>(props: Partial<${instantiated}>): ${instantiated} }`;
+    // The exports type reads the component's bindings with `typeof`, so the
+    // parameters must not shadow an export named `props` or `internals`.
+    const internalsName = ctx.generateUniqueId("internals");
+    const propsName = ctx.generateUniqueId("props");
+    genericPropsMethod = `(<${generics.text}>(this: void, ${internalsName}: import('svelte').ComponentInternals & { ${GENERIC_INSTANCE_MARKER_KEY}?: never }, ${propsName}: ${instantiated}) => ReturnType<import('svelte').Component<${instantiated}${exportsType == null ? "" : `, ${exportsType}`}>>) & { ${GENERIC_PROPS_INFERENCE_KEY}<${generics.text}>(props: Partial<${instantiated}>): ${instantiated} }`;
     // The type side is generic too, so `Foo<Row>` names a specific instance.
     // A parameter without a default defaults to its top-level placeholder
     // alias, so a bare `Foo` keeps using the constraints. The constraint text

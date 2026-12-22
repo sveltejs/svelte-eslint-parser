@@ -510,9 +510,7 @@ describeSvelte5("synthetic component default export (runes, Svelte 5)", () => {
       /function \$_genericPropsScope\d+<T>\(\) \{return null as any as \{ items: T\[\]; selected: T \};\}/.test(
         code,
       ) &&
-        code.includes(
-          `: (<T>(this: void, internals: import('svelte').ComponentInternals, props: ReturnType<typeof $_genericPropsScope`,
-        ) &&
+        code.includes(`: (<T>(this: void, $_internals`) &&
         code.includes(
           `>>) & { $$genericProps<T>(props: Partial<ReturnType<typeof $_genericPropsScope`,
         ) &&
@@ -3870,6 +3868,57 @@ void picked;`;
             .join("\n"),
         );
       }
+    });
+
+    for (const { name, props, errors } of [
+      {
+        name: "types the props of an instance from its type arguments",
+        props: `items={[]} onselect={(item) => item.toUpperCase()}`,
+        errors: [],
+      },
+      {
+        name: "rejects misuse of the props of an instance",
+        props: `items={[]} onselect={(item) => item.toFixed()}`,
+        errors: [2551],
+      },
+    ]) {
+      it(name, () => {
+        const diagnostics = realResolutionDiagnostics(
+          `<script lang="ts" generics="T">
+  let { items, onselect }: { items: T[]; onselect: (item: T) => void } = $props();
+</script>`,
+          "const StringFoo = Foo<string>;",
+          { template: `<StringFoo ${props} />` },
+        ).filter((d) => d.code !== 2695);
+        assert.deepStrictEqual(
+          diagnostics.map((d) => d.code),
+          errors,
+          diagnostics
+            .map((d) => ts.flattenDiagnosticMessageText(d.messageText, " "))
+            .join("\n"),
+        );
+      });
+    }
+
+    it("keeps exports named `props` and `internals` on an instance", () => {
+      const diagnostics = realResolutionDiagnostics(
+        `<script lang="ts" generics="T">
+  export let x: T | undefined = undefined;
+  export const props = () => "hi";
+  export const internals = 123;
+</script>`,
+        `declare const instance: ReturnType<typeof Foo<string>>;
+const result: string = instance.props();
+instance.internals.toFixed();
+void result;`,
+      );
+      assert.deepStrictEqual(
+        diagnostics.map((d) => d.code),
+        [],
+        diagnostics
+          .map((d) => ts.flattenDiagnosticMessageText(d.messageText, " "))
+          .join("\n"),
+      );
     });
 
     it("does not pass `bind:this` as a prop", () => {

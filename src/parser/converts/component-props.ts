@@ -4,7 +4,10 @@ import type { Context } from "../../context/index.js";
 import type * as SvAST from "../svelte-ast-types.js";
 import type * as Compiler from "../svelte-ast-types-for-v5.js";
 import { svelteVersion } from "../svelte-version.js";
-import { GENERIC_PROPS_INFERENCE_KEY } from "../typescript/analyze/component.js";
+import {
+  GENERIC_INSTANCE_MARKER_KEY,
+  GENERIC_PROPS_INFERENCE_KEY,
+} from "../typescript/analyze/component.js";
 import { getWithLoc } from "./common.js";
 
 /** Props type text of a component element, used to type what it is passed. */
@@ -140,6 +143,7 @@ export function prepareGenericComponentProps(
   const id = ctx.scriptLet.addGenericPropsInference(
     elementName,
     GENERIC_PROPS_INFERENCE_KEY,
+    GENERIC_INSTANCE_MARKER_KEY,
     entries,
   );
   // `any` means the component is not generic or inference failed.
