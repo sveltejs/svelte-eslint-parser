@@ -4199,6 +4199,265 @@ void focus;`,
   }
 });
 
+describeSvelte5("event attributes typed from `svelte/elements`", () => {
+  const compilerOptions: ts.CompilerOptions = {
+    paths: {
+      svelte: [svelteTypesPath],
+      "svelte/elements": [
+        path.join(
+          path.dirname(require2.resolve("svelte/package.json")),
+          "elements.d.ts",
+        ),
+      ],
+    },
+  };
+  const component = `<script lang="ts">
+  let { value }: { value: string } = $props();
+</script>
+<p>{value}</p>`;
+  const customElement = `declare module "svelte/elements" {
+  interface SvelteHTMLElements {
+    "my-element": HTMLAttributes<HTMLElement> & {
+      "onmy-event"?: (event: CustomEvent<{ id: number }>) => void;
+    };
+  }
+}
+import type { HTMLAttributes } from "svelte/elements";`;
+  const openCustomElement = `import type {} from "svelte/elements";
+declare module "svelte/elements" {
+  interface SvelteHTMLElements {
+    "my-element": {
+      [key: string]: any;
+      "on:my-event"?: (event: CustomEvent<{ id: number }>) => void;
+    };
+  }
+}`;
+  const unionCustomElement = `import type {} from "svelte/elements";
+declare module "svelte/elements" {
+  interface SvelteHTMLElements {
+    "my-element":
+      | { mode: "picker"; onpick?: (event: CustomEvent<{ id: number }>) => void }
+      | { mode: "viewer" };
+  }
+}`;
+  for (const { name, script, template, errors } of [
+    {
+      name: "types a handler on `svelte:window`",
+      template: `<svelte:window onpointerdown={(event) => event.pointerId.toFixed()} />`,
+      errors: [],
+    },
+    {
+      name: "types a handler on `svelte:document`",
+      template: `<svelte:document onvisibilitychange={(event) => event.timeStamp.toFixed()} />`,
+      errors: [],
+    },
+    {
+      name: "types a handler on `svelte:body`",
+      template: `<svelte:body onkeydown={(event) => event.key.trim()} />`,
+      errors: [],
+    },
+    {
+      name: "types the `onerror` handler on `svelte:boundary`",
+      template: `<svelte:boundary onerror={(error, reset) => { void error; reset(); }}><p></p></svelte:boundary>`,
+      errors: [],
+    },
+    {
+      name: "rejects misuse of a `svelte:boundary` handler parameter",
+      template: `<svelte:boundary onerror={(error, reset) => { void error; reset(1); }}><p></p></svelte:boundary>`,
+      errors: [2554],
+    },
+    {
+      name: "types a capture handler on an HTML element",
+      template: `<button onclickcapture={(event) => event.clientX.toFixed()}></button>`,
+      errors: [],
+    },
+    {
+      name: "types a handler a custom element declares",
+      script: customElement,
+      template: `<my-element onmy-event={(event) => event.detail.id.toFixed()}></my-element>`,
+      errors: [],
+    },
+    {
+      name: "rejects misuse of a handler parameter a custom element declares",
+      script: customElement,
+      template: `<my-element onmy-event={(event) => event.detail.id.trim()}></my-element>`,
+      errors: [2339],
+    },
+    {
+      name: "keeps the native event of `on:` directives on `svelte:window`",
+      template: `<svelte:window on:keydown={(event) => event.key.trim()} on:error={(event) => event.message.trim()} />`,
+      errors: [],
+    },
+    {
+      name: "prefers a declared `on:` handler to an index signature",
+      script: openCustomElement,
+      template: `<my-element onmy-event={(event) => event.detail.id.toFixed()}></my-element>`,
+      errors: [],
+    },
+    {
+      name: "rejects misuse of a declared `on:` handler next to an index signature",
+      script: openCustomElement,
+      template: `<my-element onmy-event={(event) => event.detail.id.trim()}></my-element>`,
+      errors: [2339],
+    },
+    {
+      name: "types a handler only one member of an attribute union declares",
+      script: unionCustomElement,
+      template: `<my-element mode="picker" onpick={(event) => event.detail.id.toFixed()}></my-element>`,
+      errors: [],
+    },
+    {
+      name: "rejects misuse of a handler only one member of an attribute union declares",
+      script: unionCustomElement,
+      template: `<my-element mode="picker" onpick={(event) => event.detail.id.trim()}></my-element>`,
+      errors: [2339],
+    },
+    {
+      name: "types a capture handler from the plain event attribute",
+      template: `<svelte:window onstoragecapture={(event) => event.key?.trim()} />`,
+      errors: [],
+    },
+    {
+      name: "rejects misuse of a capture handler typed from the plain event attribute",
+      template: `<svelte:window onstoragecapture={(event) => event.key?.toFixed()} />`,
+      errors: [2551],
+    },
+    {
+      name: "does not take `gotpointercapture` for a capture handler",
+      template: `<div ongotpointercapture={(event) => event.pointerId.toFixed()}></div>`,
+      errors: [],
+    },
+  ] as {
+    name: string;
+    script?: string;
+    template: string;
+    errors: number[];
+  }[]) {
+    it(name, () => {
+      const diagnostics = realResolutionDiagnostics(component, script ?? "", {
+        template,
+        compilerOptions,
+      });
+      assert.deepStrictEqual(
+        diagnostics.map((d) => d.code),
+        errors,
+        diagnostics
+          .map((d) => ts.flattenDiagnosticMessageText(d.messageText, " "))
+          .join("\n"),
+      );
+    });
+  }
+});
+
+describeSvelte5("`{@attach}` expressions typed from `svelte/elements`", () => {
+  const compilerOptions: ts.CompilerOptions = {
+    paths: {
+      svelte: [svelteTypesPath],
+      "svelte/elements": [
+        path.join(
+          path.dirname(require2.resolve("svelte/package.json")),
+          "elements.d.ts",
+        ),
+      ],
+    },
+  };
+  const component = `<script lang="ts">
+  let { value }: { value: string } = $props();
+</script>
+<p>{value}</p>`;
+  const forwardingComponent = `<script lang="ts">
+  import type { HTMLAttributes } from "svelte/elements";
+  let { ...rest }: HTMLAttributes<HTMLDivElement> = $props();
+</script>
+<div {...rest}></div>`;
+  for (const { name, componentSource, script, template, errors } of [
+    {
+      name: "types an attachment on an HTML element",
+      template: `<div {@attach (element) => { void element.offsetWidth.toFixed(); }}></div>`,
+      errors: [],
+    },
+    {
+      name: "rejects misuse of an HTML element attachment parameter",
+      template: `<input {@attach (element) => { void element.value.toFixed(); }} />`,
+      errors: [2551],
+    },
+    {
+      name: "types an attachment on `svelte:window`",
+      template: `<svelte:window {@attach (target) => { void target.scrollY.toFixed(); }} />`,
+      errors: [],
+    },
+    {
+      name: "types an attachment on `svelte:element`",
+      template: `<svelte:element this="div" {@attach (element) => { void element.tagName.trim(); }} />`,
+      errors: [],
+    },
+    {
+      name: "types an attachment on a component from its attachment prop",
+      componentSource: forwardingComponent,
+      template: `<Foo {@attach (element) => { void element.offsetWidth.toFixed(); }} />`,
+      errors: [],
+    },
+    {
+      name: "leaves the attachment parameter implicitly `any` on a component without an attachment prop",
+      template: `<Foo value="" {@attach (element) => { void element.anything(); }} />`,
+      errors: [7006],
+    },
+    {
+      name: "types an attachment on `svelte:component` from its attachment prop",
+      componentSource: forwardingComponent,
+      template: `<svelte:component this={Foo} {@attach (element) => { void element.offsetWidth.toFixed(); }} />`,
+      errors: [],
+    },
+    {
+      name: "types an attachment on a nullable `svelte:component` in an object",
+      componentSource: forwardingComponent,
+      script: "declare const views: { Main: typeof Foo | null };",
+      template: `<svelte:component this={views.Main} {@attach (element) => { void element.offsetWidth.trim(); }} />`,
+      errors: [2339],
+    },
+    {
+      name: "leaves the attachment parameter implicitly `any` on a `svelte:component` it cannot name",
+      componentSource: forwardingComponent,
+      template: `<svelte:component this={(() => Foo)()} {@attach (element) => { void element.anything(); }} />`,
+      errors: [7006],
+    },
+    {
+      name: "types an attachment on an SVG element",
+      template: `<svg {@attach (element) => { void element.viewBox.baseVal.width.toFixed(); }}></svg>`,
+      errors: [],
+    },
+    {
+      name: "types an attachment next to a local `Element` type",
+      script: `type Element = { foo: string };
+declare const own: Element;
+void own;`,
+      template: `<svelte:element this="div" {@attach (element) => { void element.tagName.trim(); }} /><div {@attach (element) => { void element.offsetWidth; }}></div>`,
+      errors: [],
+    },
+  ] as {
+    name: string;
+    componentSource?: string;
+    script?: string;
+    template: string;
+    errors: number[];
+  }[]) {
+    it(name, () => {
+      const diagnostics = realResolutionDiagnostics(
+        componentSource ?? component,
+        script ?? "",
+        { template, compilerOptions },
+      );
+      assert.deepStrictEqual(
+        diagnostics.map((d) => d.code),
+        errors,
+        diagnostics
+          .map((d) => ts.flattenDiagnosticMessageText(d.messageText, " "))
+          .join("\n"),
+      );
+    });
+  }
+});
+
 describeSvelte5(
   "discriminated union props selected by static attributes",
   () => {

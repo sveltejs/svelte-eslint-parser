@@ -28,7 +28,10 @@ import type { Context } from "../../context/index.js";
 import type * as SvAST from "../svelte-ast-types.js";
 import type * as Compiler from "../svelte-ast-types-for-v5.js";
 import { getWithLoc, indexOf } from "./common.js";
-import { getComponentPropsType } from "./component-props.js";
+import {
+  getComponentPropsType,
+  getDynamicComponentName,
+} from "./component-props.js";
 import { convertMustacheTag } from "./mustache.js";
 import { convertTextToLiteral } from "./text.js";
 import { ParseError } from "../../errors.js";
@@ -291,9 +294,17 @@ function buildAttributeType(
   if (
     svelteVersion.gte(5) &&
     attrName.startsWith("on") &&
-    (element.type !== "SvelteElement" || element.kind === "html")
+    (element.type !== "SvelteElement" ||
+      element.kind === "html" ||
+      isTypedSpecialElement(element, ctx))
   ) {
-    return buildEventHandlerType(element, attrName.slice(2), ctx);
+    const name = attrName.slice(2);
+    return buildEventHandlerType(
+      element,
+      isCaptureEvent(name) ? name.slice(0, -"capture".length) : name,
+      ctx,
+      attrName,
+    );
   }
   if (element.type !== "SvelteElement" || element.kind !== "component") {
     return null;
@@ -329,6 +340,31 @@ function buildAttributeType(
   }) {
     return `${types.check} extends ${types.extends}?(${types.true}):(${types.false})`;
   }
+}
+
+/** Whether Svelte 5 listens to this event attribute in the capture phase. */
+function isCaptureEvent(name: string): boolean {
+  return (
+    name.endsWith("capture") &&
+    name !== "gotpointercapture" &&
+    name !== "lostpointercapture"
+  );
+}
+
+/** Special elements whose attributes `svelte/elements` declares. */
+const TYPED_SPECIAL_ELEMENTS = new Set([
+  "svelte:window",
+  "svelte:document",
+  "svelte:body",
+  "svelte:boundary",
+]);
+
+/** Whether `svelte/elements` declares the attributes of this special element. */
+function isTypedSpecialElement(element: SvelteElement, ctx: Context): boolean {
+  return (
+    element.kind === "special" &&
+    TYPED_SPECIAL_ELEMENTS.has(ctx.elements.get(element)!.name)
+  );
 }
 
 /** Convert for Spread */
@@ -369,9 +405,14 @@ function convertAttachTag(
     ...ctx.getConvertLocation(node),
   };
 
-  ctx.scriptLet.addExpression(node.expression, attachTag, null, (es) => {
-    attachTag.expression = es;
-  });
+  ctx.scriptLet.addExpression(
+    node.expression,
+    attachTag,
+    buildAttachmentType(parent.parent, ctx),
+    (es) => {
+      attachTag.expression = es;
+    },
+  );
 
   const atAttachStart = ctx.code.indexOf("@attach", attachTag.range[0]);
   ctx.addToken("MustacheKeyword", {
@@ -380,6 +421,41 @@ function convertAttachTag(
   });
 
   return attachTag;
+}
+
+/**
+ * Type of an `{@attach}` expression: an attachment of the element, as
+ * `svelte/elements` declares it, or the attachment prop of a component, which
+ * receives it under a symbol key.
+ */
+function buildAttachmentType(
+  element: SvelteElement | SvelteScriptElement | SvelteStyleElement,
+  ctx: Context,
+): string | null {
+  if (
+    !ctx.isTypeScript() ||
+    !svelteVersion.gte(5) ||
+    element.type !== "SvelteElement"
+  ) {
+    return null;
+  }
+  if (
+    element.kind === "component" ||
+    getDynamicComponentName(element, ctx) != null
+  ) {
+    const componentPropsType = getComponentPropsType(element, ctx);
+    return `(${componentPropsType} extends infer MEMBER?(MEMBER extends unknown?symbol extends keyof MEMBER?MEMBER[symbol]:never:never) extends infer ATTACHMENT?[ATTACHMENT] extends [never]?any:ATTACHMENT:never:never)`;
+  }
+  const name = ctx.elements.get(element)!.name;
+  if (name === "svelte:element") {
+    // It renders a tag known only at runtime.
+    return "import('svelte/elements').HTMLAttributes<globalThis.Element>[symbol]";
+  }
+  if (element.kind !== "html" && !isTypedSpecialElement(element, ctx)) {
+    return null;
+  }
+  // `svelte/elements` declares no attachment on SVG elements.
+  return `(import('svelte/elements').SvelteHTMLElements['${name}'] extends infer ATTRS?symbol extends keyof ATTRS?ATTRS[symbol]:import('svelte/attachments').Attachment<${buildTagElementType(name)}>:never)`;
 }
 
 /** Convert for Binding Directive */
@@ -515,8 +591,14 @@ function buildBindThisType(
   if (element.kind === "special") {
     return name === "svelte:element" ? "Element" : null;
   }
+  return buildTagElementType(name);
+}
+
+/** DOM type of the element a tag name creates. */
+function buildTagElementType(name: string): string {
   const tag = JSON.stringify(name);
-  return `(${tag} extends infer K ? K extends keyof HTMLElementTagNameMap ? HTMLElementTagNameMap[K] : K extends keyof SVGElementTagNameMap ? SVGElementTagNameMap[K] : Element : never)`;
+  // `globalThis` because the component may declare its own `Element` type.
+  return `(${tag} extends infer K ? K extends keyof HTMLElementTagNameMap ? HTMLElementTagNameMap[K] : K extends keyof SVGElementTagNameMap ? SVGElementTagNameMap[K] : globalThis.Element : never)`;
 }
 
 /**
@@ -577,6 +659,8 @@ function buildEventHandlerType(
   element: SvelteElement | SvelteScriptElement | SvelteStyleElement,
   eventName: string,
   ctx: Context,
+  /** The Svelte 5 attribute, such as `onclick`, when the handler is one. */
+  attributeName?: string,
 ) {
   const nativeEventHandlerType = `(e:${conditional({
     check: `'${eventName}'`,
@@ -617,33 +701,94 @@ function buildEventHandlerType(
       }),
     })})=>void`;
   }
-  if (element.kind === "special") {
+  // An `on:` directive keeps the native event type on special elements.
+  if (element.kind === "special" && attributeName == null) {
     if (elementName === "svelte:component") return `(e:CustomEvent<any>)=>void`;
     return nativeEventHandlerType;
   }
-  const attrName = `on:${eventName}`;
   const svelteHTMLElementsType = "import('svelte/elements').SvelteHTMLElements";
+  const legacyHandlerType = conditional({
+    check: `'on:${eventName}'`,
+    extends: "infer ATTR",
+    true: conditional({
+      check: `ATTR`,
+      extends: `keyof ${svelteHTMLElementsType}[EL]`,
+      true: `${svelteHTMLElementsType}[EL][ATTR]`,
+      false: nativeEventHandlerType,
+    }),
+    false: `never`,
+  });
   return conditional({
     check: `'${elementName}'`,
     extends: "infer EL",
     true: conditional({
       check: `EL`,
       extends: `keyof ${svelteHTMLElementsType}`,
-      true: conditional({
-        check: `'${attrName}'`,
-        extends: "infer ATTR",
-        true: conditional({
-          check: `ATTR`,
-          extends: `keyof ${svelteHTMLElementsType}[EL]`,
-          true: `${svelteHTMLElementsType}[EL][ATTR]`,
-          false: nativeEventHandlerType,
-        }),
-        false: `never`,
-      }),
+      true: getHandlerAttributeNames().reduceRight(
+        (fallback, name) =>
+          declaredAttributeType(
+            `${svelteHTMLElementsType}[EL]`,
+            name,
+            fallback,
+          ),
+        attributeName == null
+          ? legacyHandlerType
+          : conditional({
+              check: `'${attributeName}'`,
+              extends: `keyof ${svelteHTMLElementsType}[EL]`,
+              true: `${svelteHTMLElementsType}[EL]['${attributeName}']`,
+              false: legacyHandlerType,
+            }),
+      ),
       false: nativeEventHandlerType,
     }),
     false: `never`,
   });
+
+  /**
+   * Names a Svelte 5 event attribute may be declared under, best match first:
+   * its own, such as `onkeydown` or a custom element's `onmy-event`, then the
+   * `on:` one. A capture attribute gets the same event as the plain one.
+   */
+  function getHandlerAttributeNames(): string[] {
+    if (attributeName == null) {
+      return [];
+    }
+    const names = [attributeName, `on:${attributeName.slice(2)}`];
+    if (isCaptureEvent(attributeName.slice(2))) {
+      names.push(`on${eventName}`, `on:${eventName}`);
+    }
+    return names;
+  }
+
+  /**
+   * Type of an attribute some member of the `attributes` union declares. An
+   * `any` one does not count: it is usually from an index signature, which
+   * would hide the other names.
+   */
+  function declaredAttributeType(
+    attributes: string,
+    name: string,
+    fallback: string,
+  ) {
+    const declared = conditional({
+      check: "MEMBER",
+      extends: "unknown",
+      true: conditional({
+        check: `'${name}'`,
+        extends: "keyof MEMBER",
+        true: conditional({
+          check: "unknown",
+          extends: `MEMBER['${name}']`,
+          true: "never",
+          false: `MEMBER['${name}']`,
+        }),
+        false: "never",
+      }),
+      false: "never",
+    });
+    return `(${attributes} extends infer MEMBER?(${declared}):never) extends infer HANDLER?([HANDLER] extends [never]?(${fallback}):HANDLER):never`;
+  }
 
   /** Generate `C extends E ? T : F` type. */
   function conditional(types: {
