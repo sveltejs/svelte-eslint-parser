@@ -137,7 +137,13 @@ function isInType(node: ESTree.Node): boolean {
  * such as `$state` when the component declares `state`.
  * This follows the synthetic store bindings in `analyze_component` of `svelte/compiler`.
  */
-function isStoreSubscription(name: string, topScope: Scope.Scope): boolean {
+function isStoreSubscription(
+  name: string,
+  topScope: Scope.Scope,
+  /** The names being checked, so that `const state = $state.x()` with a `$state` store does not loop. */
+  checking = new Set<string>(),
+): boolean {
+  if (checking.has(name)) return false;
   // Svelte removes the types, so a type does not declare the name.
   const def = topScope.set
     .get(name.slice(1))
@@ -158,7 +164,9 @@ function isStoreSubscription(name: string, topScope: Scope.Scope): boolean {
   return (
     def.type !== "Variable" ||
     // `$state` is still a rune in `let state = $state(0)`.
-    !isRuneCall(def.node.init) ||
+    !isRuneCall(def.node.init, (rune) =>
+      isStoreSubscription(rune, topScope, new Set([...checking, name])),
+    ) ||
     // A prop such as `let { state } = $props()` can be a store.
     (name !== "$props" && isPropsCall(def.node.init))
   );
@@ -234,7 +242,11 @@ export function classifyStoresNamedLikeRunes(
  * Checks whether the given expression calls a rune, such as `$state(0)`, `$state.raw(0)` and `$inspect(1).with(f)`.
  * This is a simple version of `get_rune` in `svelte/compiler`. It does not check that the rune exists, such as `$state.foo`.
  */
-function isRuneCall(node: ESTree.Node | null | undefined): boolean {
+function isRuneCall(
+  node: ESTree.Node | null | undefined,
+  /** Checks whether a rune name is a store subscription. e.g. `$derived.create()` with a `derived` store */
+  isStore: (name: string) => boolean = () => false,
+): boolean {
   const expression = skipTypes(node);
   if (expression?.type !== "CallExpression") {
     return false;
@@ -246,7 +258,11 @@ function isRuneCall(node: ESTree.Node | null | undefined): boolean {
   if (callee?.type === "CallExpression") {
     callee = skipTypes(callee.callee);
   }
-  return callee?.type === "Identifier" && runeSymbols.includes(callee.name);
+  return (
+    callee?.type === "Identifier" &&
+    runeSymbols.includes(callee.name) &&
+    !isStore(callee.name)
+  );
 }
 
 /** Skips the TypeScript nodes around the expression, because Svelte removes them. */

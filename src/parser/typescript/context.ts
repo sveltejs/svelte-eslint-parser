@@ -100,7 +100,8 @@ export class VirtualTypeScriptContext {
     let text = "";
     let index = start;
     for (const insertion of this.insertions) {
-      if (insertion.offset <= start || end < insertion.offset) continue;
+      // The same offset can be there twice, as in `appendOriginal`.
+      if (insertion.offset <= index || end < insertion.offset) continue;
       text += this.originalCode.slice(index, insertion.offset) + insertion.text;
       index = insertion.offset;
     }
