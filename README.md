@@ -319,7 +319,9 @@ or later), which reports a `Foo.svelte` and `Foo.svelte.ts` pair. A real
 library, also takes precedence, so a library component keeps the types its
 package declares.
 
-With `typescript-eslint-parser-for-extra-files` as the script parser, the hook leaves `.svelte` imports to that parser, which translates them with svelte2tsx.
+In an ES module package with `moduleResolution` set to `Node16` or `NodeNext`, TypeScript does not look for `Foo.svelte.ts` for a relative `./Foo.svelte` import, so the import keeps the ambient `.svelte` module type. Use `Bundler` resolution to get the component's types there.
+
+With `typescript-eslint-parser-for-extra-files` as the script parser and `parserOptions.project` set, the hook leaves `.svelte` imports to that parser, which translates them with svelte2tsx. With `projectService` alone, that parser calls `@typescript-eslint/parser`, and the hook still serves the `X.svelte.ts` companion.
 
 Component typing currently requires a TypeScript `<script>` and supports
 Svelte 3, 4, and 5. Props come from `$props()` annotations or destructuring

@@ -66,9 +66,33 @@ export function loadModuleCopies<T>(
     if (require) requires.push(require);
   }
 
+  function addUser(user: string, pkgPath: string) {
+    addRequire(pkgPath, () => {
+      const require = createRequire(pkgPath);
+      if (user === onlyFrom) requiresOfOnlyFrom.push(require);
+      return require;
+    });
+  }
+
   addRequire("linter", getRequireFromLinter);
   addRequire("cwd", getRequireFromCwd);
   addRequire(import.meta.url, () => createRequire(import.meta.url));
+  // A config can load a user that none of the above reaches, e.g. the
+  // `typescript-eslint` of a workspace package when ESLint runs at the root.
+  for (const filePath of Object.keys(
+    createRequire(import.meta.url).cache ?? {},
+  )) {
+    for (const user of users) {
+      const folder = `${path.sep}node_modules${path.sep}${user.split("/").join(path.sep)}${path.sep}`;
+      const index = filePath.lastIndexOf(folder);
+      if (index !== -1) {
+        addUser(
+          user,
+          `${filePath.slice(0, index + folder.length)}package.json`,
+        );
+      }
+    }
+  }
   // `requires` grows while it is walked, so users of users are reached too.
   for (let index = 0; index < requires.length; index++) {
     for (const user of users) {
@@ -78,11 +102,7 @@ export function loadModuleCopies<T>(
       } catch {
         continue;
       }
-      addRequire(pkgPath, () => {
-        const require = createRequire(pkgPath);
-        if (user === onlyFrom) requiresOfOnlyFrom.push(require);
-        return require;
-      });
+      addUser(user, pkgPath);
     }
   }
 

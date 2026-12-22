@@ -386,16 +386,15 @@ describe("ts.sys.readFile hook wiring", () => {
       const sys = { readFile: (p: string) => fs.readFileSync(p, "utf-8") };
       _patchTsSysForTesting(sys);
 
-      const before = sys.readFile(filePath);
-      assert.notStrictEqual(before, JS_SCRIPT);
-
-      // These options have no TS parser, so re-translation of a JavaScript
-      // component fails and the read falls through to raw source — proving
-      // the fallback entry was dropped rather than served from cache.
-      rememberParserOptions(
-        normalizeParserOptions({ filePath, ecmaVersion: 2024 }),
-      );
+      // As the documented language map does, the fallback types no
+      // JavaScript component.
       assert.strictEqual(sys.readFile(filePath), JS_SCRIPT);
+
+      // These options use the TS parser for JavaScript too, so the component
+      // is typed now, which proves the fallback result was dropped rather than
+      // served from cache.
+      rememberParserOptions(makeParserOptions(filePath));
+      assert.notStrictEqual(sys.readFile(filePath), JS_SCRIPT);
     });
   });
 
@@ -1557,9 +1556,40 @@ void key; void event; void notAny; void click; void done; void myEvent; void oth
     );
   });
 
+  it("keeps the type of a DOM event without a handler property or from a special element", () => {
+    const diagnostics = typeCheckConsumer(
+      `<script lang="ts">export let value: string;</script>
+<input {value} on:touchstart on:focusin on:compositionend on:error />
+<svelte:window on:keydown />
+<svelte:body on:keyup />`,
+      `type E = import("svelte").ComponentEvents<Foo>;
+type IsAny<T> = 0 extends 1 & T ? true : false;
+declare const touch: E["touchstart"];
+declare const focus: E["focusin"];
+declare const composition: E["compositionend"];
+declare const error: E["error"];
+declare const keydown: E["keydown"];
+declare const keyup: E["keyup"];
+const touches: TouchList = touch.touches;
+const related: EventTarget | null = focus.relatedTarget;
+const data: string = composition.data;
+const message: string = error.message;
+const key: string = keydown.key;
+const upKey: string = keyup.key;
+const notAny: [IsAny<E["touchstart"]>, IsAny<E["focusin"]>, IsAny<E["compositionend"]>, IsAny<E["error"]>, IsAny<E["keydown"]>, IsAny<E["keyup"]>] = [false, false, false, false, false, false];
+void touches; void related; void data; void message; void key; void upKey; void notAny;`,
+    );
+    assert.deepStrictEqual(
+      diagnostics.map((d) =>
+        ts.flattenDiagnosticMessageText(d.messageText, " "),
+      ),
+      [],
+    );
+  });
+
   it("adds no type error in a project without the DOM types", () => {
     const code = translate(
-      '<script lang="ts">export let value: string;</script><input {value} on:keydown />',
+      '<script lang="ts">export let value: string;</script><input {value} on:keydown on:touchstart on:focusin /><svelte:window on:keyup />',
     );
     const events =
       /SvelteComponent(?:Typed)?<.*?, (\{ \[evt.*?\}), \{ \[key: string\]: any \}>/u.exec(
@@ -1572,7 +1602,7 @@ void key; void event; void notAny; void click; void done; void myEvent; void oth
       name === fileName
         ? ts.createSourceFile(
             name,
-            `export type E = ${events}; export const e: E["keydown"] = 1;`,
+            `export type E = ${events}; export const e: [E["keydown"], E["touchstart"], E["focusin"], E["keyup"]] = [1, 1, 1, 1];`,
             ts.ScriptTarget.Latest,
           )
         : getSourceFile(name, ...args);
@@ -3747,6 +3777,101 @@ describe("typescript-eslint-parser-for-extra-files with the hook", () => {
         assert.deepEqual(filesOf(parse("Bar.svelte")), ["foo.svelte.tsx"]);
     `);
   });
+
+  it("keeps the svelte2tsx event types after a saved edit", () => {
+    runWithExtraFiles(`
+        const foo = (type) => '<script lang="ts">import { createEventDispatcher } from "svelte"; const emit = createEventDispatcher<{ foo: ' + type + ' }>(); emit("foo", null!);</script>';
+        write("Foo.svelte", foo("number"));
+        write("Bar.svelte", '<script lang="ts">import Foo from "./Foo.svelte";</script><Foo on:foo={(e) => e.detail} />');
+        function detail() {
+          const result = parse("Bar.svelte");
+          const checker = result.services.program.getTypeChecker();
+          const element = result.ast.body.find((node) => node.type === "SvelteElement");
+          const expression = element.startTag.attributes[0].expression.body;
+          return checker.typeToString(checker.getTypeAtLocation(result.services.esTreeNodeToTSNodeMap.get(expression)));
+        }
+        assert.equal(detail(), "number");
+        write("Foo.svelte", foo("string"));
+        parse("Foo.svelte");
+        assert.equal(detail(), "string");
+        assert.equal(detail(), "string");
+        // The component itself is linted again, as an editor does.
+        parse("Foo.svelte");
+        assert.equal(detail(), "string");
+        write("Foo.svelte", foo("boolean"));
+        parse("Foo.svelte");
+        parse("Foo.svelte");
+        assert.equal(detail(), "boolean");
+    `);
+  });
+
+  it("resolves a `package.json` import in a JavaScript component", () => {
+    runWithExtraFiles(`
+        write("package.json", JSON.stringify({ name: "app", imports: { "#foo": "./Foo.svelte" } }));
+        write("Foo.svelte", moduleOf("number"));
+        write("Bar.svelte", '<script>import { count } from "#foo"; const x = count;</script>{x}');
+        const result = parse("Bar.svelte");
+        const checker = result.services.program.getTypeChecker();
+        const script = result.ast.body.find((node) => node.type === "SvelteScriptElement");
+        const id = script.body.find((node) => node.type === "VariableDeclaration").declarations[0].id;
+        assert.equal(checker.typeToString(checker.getTypeAtLocation(result.services.esTreeNodeToTSNodeMap.get(id))), "number");
+    `);
+  });
+
+  it("refreshes importers after an unsaved edit and its revert", () => {
+    runWithExtraFiles(`
+        write("Foo.svelte", moduleOf("number"));
+        write("app.ts", 'import { count } from "./Foo.svelte"; export const x = count;');
+        assert.equal(typeOfX(), "number");
+        parse("Foo.svelte", moduleOf("boolean"));
+        assert.equal(typeOfX(), "boolean");
+        parse("Foo.svelte");
+        assert.equal(typeOfX(), "number");
+    `);
+  });
+
+  it("refreshes importers of a linked workspace component", () => {
+    runWithExtraFiles(`
+        write("ui/package.json", JSON.stringify({ name: "ui", exports: { "./*.svelte": "./*.svelte" } }));
+        write("ui/Foo.svelte", moduleOf("number"));
+        fs.mkdirSync(path.join(dir, "links", "node_modules"), { recursive: true });
+        fs.symlinkSync(path.join(dir, "ui"), path.join(dir, "links", "node_modules", "ui"), "dir");
+        write("app.ts", 'import { count } from "ui/Foo.svelte"; export const x = count;');
+        // \`ui\` resolves through the link in \`links/node_modules\`.
+        write("tsconfig.json", JSON.stringify({ compilerOptions: { strict: true, module: "ESNext", moduleResolution: "Bundler", typeRoots: [], types: [], baseUrl: ".", paths: { "ui/*": ["./links/node_modules/ui/*"] } }, include: ["./*.ts", "./ui/*.svelte"] }));
+        assert.equal(typeOfX(), "number");
+        write("ui/Foo.svelte", moduleOf("string"));
+        parse("ui/Foo.svelte");
+        assert.equal(typeOfX(), "string");
+    `);
+  });
+
+  it("refreshes a project that read the component before another one", () => {
+    runWithExtraFiles(`
+        write("Foo.svelte", moduleOf("number"));
+        write("app.ts", 'import { count } from "./Foo.svelte"; export const x = count;');
+        write("test/tsconfig.json", JSON.stringify({ compilerOptions: { strict: true, module: "ESNext", moduleResolution: "Bundler" }, include: ["./*.ts"] }));
+        const test = 'import { count } from "../Foo.svelte"; export const x = count;';
+        write("test/a.ts", test);
+        assert.equal(typeOfX(), "number");
+        write("Foo.svelte", moduleOf("string"));
+        extra.parseForESLint(test, { ...options, project: path.join(dir, "test", "tsconfig.json"), filePath: path.join(dir, "test", "a.ts") });
+        parse("Foo.svelte");
+        assert.equal(typeOfX(), "string");
+    `);
+  });
+
+  it("refreshes importers when the parser is only set for JavaScript", () => {
+    runWithExtraFiles(`
+        const source = (n) => "<script " + ${JSON.stringify(svelteVersion.gte(5) ? "module" : 'context="module"')} + ">export const count = " + n + ";</script>";
+        write("Foo.svelte", source(1));
+        write("app.ts", 'import { count } from "./Foo.svelte"; export const x = count;');
+        assert.equal(typeOfX(), "1");
+        write("Foo.svelte", source(2));
+        parser.parseForESLint(source(2), { ...options, filePath: path.join(dir, "Foo.svelte"), parser: { js: extra } });
+        assert.equal(typeOfX(), "2");
+    `);
+  });
 });
 
 describe("default hook regressions", () => {
@@ -3861,6 +3986,72 @@ describe("default hook regressions", () => {
         assert.equal(read(), "count: boolean");
     `);
   });
+
+  it("does not give importers the re-exports of the instance script", () => {
+    for (const reexport of [
+      'export * from "svelte";',
+      'export { tick } from "svelte";',
+    ]) {
+      const diagnostics = typeCheckConsumer(
+        `<script lang="ts">${reexport}</script>`,
+        `import { tick } from "./Foo";\nvoid tick;`,
+      );
+      assert.ok(
+        diagnostics.some((d) => d.code === 2305 || d.code === 2614),
+        reexport,
+      );
+    }
+  });
+
+  it("types no JavaScript component before the first parse", () => {
+    runInFolder(`
+        const plain = path.join(dir, "Plain.svelte");
+        fs.writeFileSync(plain, "<script>export let count = 1;</script>");
+        assert.equal(ts.sys.fileExists(plain + ".ts"), false);
+        parser.parseForESLint("<p>Hello</p>", { filePath: path.join(dir, "Page.svelte"), parser: { ts: tsParser } });
+        assert.equal(ts.sys.fileExists(plain + ".ts"), false);
+    `);
+  });
+
+  it("finds a TypeScript script after a quoted `>` in another attribute", () => {
+    runInFolder(`
+        fs.writeFileSync(foo, '<script generics="T extends Record<string, unknown>" lang="ts">export let items: T[];</script>');
+        parser.parseForESLint("<p>Hello</p>", { filePath: path.join(dir, "Page.svelte") });
+        assert.equal(ts.sys.fileExists(foo + ".ts"), true);
+    `);
+  });
+
+  for (const mode of ["projectService", "none"]) {
+    it(`refreshes a project importer of a component linted with ${mode}`, () => {
+      runInFolder(`
+        const code = 'import Foo from "./Foo.svelte"; export { Foo };';
+        fs.writeFileSync(path.join(dir, "consumer.ts"), code);
+        const base = { tsconfigRootDir: dir, extraFileExtensions: [".svelte"], disallowAutomaticSingleRunInference: true };
+        const read = () => tsParser.parseForESLint(code, { ...base, project: "./tsconfig.json", filePath: path.join(dir, "consumer.ts") })
+          .services.program.getSourceFile(foo + ".ts").text.match(/count: \\w+/)[0];
+        assert.equal(read(), "count: number");
+        fs.writeFileSync(foo, component("string"));
+        parser.parseForESLint(component("string"), { ...base, filePath: foo, parser: tsParser, ...(${JSON.stringify(mode)} === "none" ? {} : { projectService: true }) });
+        assert.equal(read(), "count: string");
+      `);
+    });
+  }
+
+  for (const mode of ["project", "projectService"]) {
+    it(`gives importers a component fixed after it was imported (${mode})`, () => {
+      runInFolder(`
+        const code = 'import Foo from "./Foo.svelte"; export { Foo };';
+        fs.writeFileSync(path.join(dir, "consumer.ts"), code);
+        const options = { tsconfigRootDir: dir, extraFileExtensions: [".svelte"], disallowAutomaticSingleRunInference: true, ...(${JSON.stringify(mode)} === "project" ? { project: "./tsconfig.json" } : { projectService: true }) };
+        fs.writeFileSync(foo, '<script lang="ts">export let count: ;</script>');
+        const read = () => Boolean(tsParser.parseForESLint(code, { ...options, filePath: path.join(dir, "consumer.ts") }).services.program.getSourceFile(foo + ".ts"));
+        assert.equal(read(), false);
+        fs.writeFileSync(foo, component("number"));
+        parser.parseForESLint(component("number"), { ...options, filePath: foo, parser: tsParser });
+        assert.equal(read(), true);
+      `);
+    });
+  }
 
   it("lets typescript-eslint release its project services", () => {
     runInFolder(
@@ -3997,6 +4188,120 @@ module.exports = { version: ${JSON.stringify(version)}, sys: {
     assert.strictEqual(seesCompanion("typescript", "."), "1.0.0 true");
   });
 
+  it("translates with another parser copy when the newest one fails", () => {
+    const realParser = createRequire(import.meta.url).resolve(
+      "@typescript-eslint/parser",
+    );
+    // The newest copy loads, but cannot parse this component, e.g. with an
+    // older TypeScript. The copy of \`typescript-eslint\` can.
+    write(
+      "Foo.svelte",
+      '<script lang="ts">import data from "./data.json" with { type: "json" }; export let count: number;</script>',
+    );
+    write(
+      "node_modules/@typescript-eslint/parser/package.json",
+      JSON.stringify({ name: "@typescript-eslint/parser", version: "99.0.0" }),
+    );
+    write(
+      "node_modules/@typescript-eslint/parser/index.js",
+      `const real = require(${JSON.stringify(realParser)});
+module.exports = { ...real, parseForESLint(code, options) {
+  if (code.includes("with {")) throw new Error("unsupported");
+  return real.parseForESLint(code, options);
+} };`,
+    );
+    const nested =
+      "node_modules/typescript-eslint/node_modules/@typescript-eslint/parser";
+    writePackage("node_modules/typescript-eslint", "typescript-eslint");
+    writePackage(nested, "@typescript-eslint/parser");
+    write(
+      `${nested}/index.js`,
+      `module.exports = require(${JSON.stringify(realParser)});`,
+    );
+    assert.match(
+      seesCompanion("typescript", path.relative(dir, path.dirname(realParser))),
+      / true$/u,
+    );
+  });
+
+  it("refreshes the watch programs of another parser copy", () => {
+    const require = createRequire(import.meta.url);
+    const lib = require.resolve("@typescript-eslint/parser");
+    // Another copy of `@typescript-eslint/parser` and typescript-estree.
+    const pnpm = path.join(
+      path.dirname(fs.realpathSync(path.resolve("node_modules/typescript"))),
+      "../..",
+    );
+    const webFolder = fs
+      .readdirSync(pnpm)
+      .filter((name) => name.startsWith("@typescript-eslint+parser@"))
+      .map((name) =>
+        path.join(
+          pnpm,
+          name,
+          "node_modules/@typescript-eslint/parser/dist/index.js",
+        ),
+      )
+      .find(
+        (entry) =>
+          fs.existsSync(entry) &&
+          fs.realpathSync(entry) !== fs.realpathSync(lib),
+      );
+    // Only pnpm installs several copies here.
+    if (!webFolder) return;
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(require.resolve("tsx/esm")).href,
+        "--input-type=module",
+        "-e",
+        `
+        import fs from "node:fs";
+        import path from "node:path";
+        import { createRequire } from "node:module";
+        import assert from "node:assert/strict";
+        const svelte = await import(${JSON.stringify(new URL("../../src/index.ts", import.meta.url).href)});
+        const require = createRequire(import.meta.url);
+        const lib = require(${JSON.stringify(lib)});
+        const web = require(${JSON.stringify(webFolder)});
+        const dir = ${JSON.stringify(dir)};
+        const opts = { tsconfigRootDir: dir, extraFileExtensions: [".svelte"], disallowAutomaticSingleRunInference: true };
+        const source = (type) => '<script ' + ${JSON.stringify(svelteVersion.gte(5) ? "module" : 'context="module"')} + ' lang="ts">export type T = ' + type + ';</script>';
+        const foo = path.join(dir, "lib", "Foo.svelte");
+        const code = 'import type { T } from "../lib/Foo.svelte"; let x: T;';
+        for (const name of ["lib", "web"]) {
+          fs.mkdirSync(path.join(dir, name), { recursive: true });
+          fs.writeFileSync(path.join(dir, name, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "ESNext", moduleResolution: "Bundler", types: [] }, include: ["./*"] }));
+        }
+        fs.writeFileSync(foo, source("string"));
+        fs.writeFileSync(path.join(dir, "web", "app.ts"), code);
+        function type() {
+          const { ast, services } = web.parseForESLint(code, { ...opts, project: "./web/tsconfig.json", filePath: path.join(dir, "web", "app.ts") });
+          const checker = services.program.getTypeChecker();
+          const id = services.esTreeNodeToTSNodeMap.get(ast.body[1].declarations[0].id);
+          return checker.typeToString(checker.getTypeAtLocation(id));
+        }
+        svelte.parseForESLint(source("string"), { ...opts, project: "./lib/tsconfig.json", parser: lib, filePath: foo });
+        assert.equal(type(), "string");
+        fs.writeFileSync(foo, source("number"));
+        svelte.parseForESLint(source("number"), { ...opts, project: "./lib/tsconfig.json", parser: lib, filePath: foo });
+        assert.equal(type(), "number");
+      `,
+      ],
+      {
+        encoding: "utf8",
+        timeout: 30000,
+        env: {
+          // eslint-disable-next-line no-process-env -- isolate the opt-in hook in a subprocess
+          ...process.env,
+          SVELTE_ESLINT_PARSER_EXPERIMENTAL_TS_SYS_HOOK: "1",
+        },
+      },
+    );
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+  });
+
   it("patches the copy that only the running linter reaches", () => {
     writeFakeTypeScript("app/node_modules/typescript", "2.0.0");
     writePackage("tools/node_modules/eslint", "eslint", "9.0.0");
@@ -4051,6 +4356,45 @@ describe("loadModuleCopies", () => {
         },
       );
       assert.strictEqual(child.stdout.trim(), '[[],["found"],["found"]]');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("finds a package through a user that is already loaded", () => {
+    const dir = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "load-module-copies-")),
+    );
+    try {
+      // Only a workspace package reaches the user, as a config there loads it.
+      const user = path.join(dir, "packages/web/node_modules/some-user");
+      const dependency = path.join(user, "node_modules/some-parser");
+      fs.mkdirSync(dependency, { recursive: true });
+      fs.writeFileSync(path.join(user, "package.json"), "{}");
+      fs.writeFileSync(path.join(user, "index.js"), "");
+      fs.writeFileSync(path.join(dependency, "package.json"), "{}");
+      fs.writeFileSync(
+        path.join(dependency, "index.js"),
+        "module.exports = 'found';",
+      );
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          pathToFileURL(createRequire(import.meta.url).resolve("tsx/esm")).href,
+          "--input-type=module",
+          "-e",
+          `
+          import { createRequire } from "node:module";
+          const { loadModuleCopies } = await import(${JSON.stringify(new URL("../../src/utils/cjs-module.ts", import.meta.url).href)});
+          const before = loadModuleCopies("some-parser", ["some-user"]);
+          createRequire(import.meta.url)(${JSON.stringify(path.join(user, "index.js"))});
+          console.log(JSON.stringify([before, loadModuleCopies("some-parser", ["some-user"])]));
+        `,
+        ],
+        { cwd: dir, encoding: "utf8", timeout: 30000 },
+      );
+      assert.strictEqual(child.stdout.trim(), '[[],["found"]]', child.stderr);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -4202,11 +4546,144 @@ module.exports = { sys: {
     `);
   });
 
+  it("does not reuse a translation from a copy with other runes options", () => {
+    runCopies(`
+        fs.writeFileSync(foo, '<script lang="ts">let { count }: { count: number } = $props();</script>');
+        const parent = '<script lang="ts">import Foo from "../Foo.svelte";</script><Foo count={1}/>';
+        const opts = { ...options, tsconfigRootDir: dir, disallowAutomaticSingleRunInference: true };
+        app.parseForESLint("<p>hi</p>", { ...opts, filePath: path.join(dir, "Other.svelte") });
+        const texts = {};
+        for (const [copy, name] of [[plugin, "legacy"], [app, "app"]]) {
+          const folder = path.join(dir, name);
+          fs.mkdirSync(folder);
+          const filePath = path.join(folder, "Parent.svelte");
+          fs.writeFileSync(filePath, parent);
+          fs.writeFileSync(path.join(folder, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "ESNext", moduleResolution: "Bundler" }, include: ["*.svelte"] }));
+          const { services } = copy.parseForESLint(parent, { ...opts, filePath, project: "./" + name + "/tsconfig.json", svelteFeatures: { runes: name === "app" } });
+          texts[name] = services.program.getSourceFile(foo + ".ts").text;
+        }
+        assert.notEqual(texts.app, texts.legacy);
+        assert.equal(texts.app, app.parseForESLint(fs.readFileSync(foo, "utf8"), { ...opts, svelteFeatures: { runes: true } }) && ts.sys.readFile(foo + ".ts"));
+    `);
+  });
+
+  it("refreshes for each installation of a parser named by a string", () => {
+    // The plugin's copy resolves another `@typescript-eslint/parser`.
+    const root = path.resolve("node_modules");
+    const pnpm = path.join(
+      path.dirname(fs.realpathSync(path.join(root, "typescript"))),
+      "../..",
+    );
+    const own = fs.realpathSync(path.join(root, "@typescript-eslint/parser"));
+    const other = fs
+      .readdirSync(pnpm)
+      .filter((name) => name.startsWith("@typescript-eslint+parser@"))
+      .map((name) =>
+        path.join(pnpm, name, "node_modules/@typescript-eslint/parser"),
+      )
+      .find(
+        (folder) =>
+          fs.existsSync(path.join(folder, "dist/index.js")) &&
+          fs.realpathSync(folder) !== own,
+      );
+    // Only pnpm installs several copies here.
+    if (!other) return;
+    const modules = path.join(copyRoot, "node_modules");
+    fs.unlinkSync(modules);
+    fs.mkdirSync(path.join(modules, "@typescript-eslint"), { recursive: true });
+    for (const name of fs.readdirSync(root)) {
+      if (name === "@typescript-eslint" || name === ".bin") continue;
+      fs.symlinkSync(path.join(root, name), path.join(modules, name), "dir");
+    }
+    for (const name of fs.readdirSync(path.join(root, "@typescript-eslint"))) {
+      fs.symlinkSync(
+        name === "parser" ? other : path.join(root, "@typescript-eslint", name),
+        path.join(modules, "@typescript-eslint", name),
+        "dir",
+      );
+    }
+    runCopies(`
+        const code = 'import Foo from "./Foo.svelte"; export { Foo };';
+        fs.writeFileSync(path.join(dir, "consumer.ts"), code);
+        fs.writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "ESNext", moduleResolution: "Bundler" }, include: ["*.svelte", "*.ts"] }));
+        const opts = { ...options, parser: "@typescript-eslint/parser", project: "./tsconfig.json", tsconfigRootDir: dir, disallowAutomaticSingleRunInference: true };
+        const read = () => tsParser.parseForESLint(code, { ...opts, filePath: path.join(dir, "consumer.ts") })
+          .services.program.getSourceFile(foo + ".ts").text.match(/count: \\w+/)[0];
+        app.parseForESLint(component("number"), opts);
+        assert.equal(read(), "count: number");
+        plugin.parseForESLint(component("string"), opts);
+        app.parseForESLint(component("string"), opts);
+        assert.equal(read(), "count: string");
+    `);
+  });
+
+  it("does not count a parse with `project: false` as a refresh", () => {
+    runCopies(`
+        const code = 'import Foo from "./Foo.svelte"; export { Foo };';
+        fs.writeFileSync(path.join(dir, "consumer.ts"), code);
+        fs.writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "ESNext", moduleResolution: "Bundler" }, include: ["*.svelte", "*.ts"] }));
+        const project = { ...options, project: "./tsconfig.json", tsconfigRootDir: dir, disallowAutomaticSingleRunInference: true };
+        const read = () => tsParser.parseForESLint(code, { ...project, filePath: path.join(dir, "consumer.ts") })
+          .services.program.getSourceFile(foo + ".ts").text.match(/count: \\w+/)[0];
+        app.parseForESLint(component("number"), project);
+        assert.equal(read(), "count: number");
+        plugin.parseForESLint(component("string"), { ...project, project: false });
+        app.parseForESLint(component("string"), project);
+        assert.equal(read(), "count: string");
+    `);
+  });
+
+  it("translates with the copy of the Svelte that the component resolves", () => {
+    // As a copy in a workspace with Svelte 4, which translates any component.
+    editCopy("ts-sys-hook.ts", "svelte: compilerVersion,", 'svelte: "4.2.20",');
+    editCopy(
+      "parser/svelte-to-virtual-ts.ts",
+      "): string | null {",
+      '): string | null {\n  if (filePath) return "export const fromPlugin = 1;";',
+    );
+    runCopies(`
+        // The component resolves the Svelte of this copy.
+        fs.symlinkSync(${JSON.stringify(path.resolve("node_modules"))}, path.join(dir, "node_modules"), "dir");
+        fs.mkdirSync(path.join(dir, "legacy"));
+        plugin.parseForESLint('<script lang="ts">export let name: string;</script>', { ...options, filePath: path.join(dir, "legacy", "Other.svelte") });
+        assert.doesNotMatch(ts.sys.readFile(foo + ".ts"), /fromPlugin/);
+    `);
+  });
+
+  it("refreshes the translation of the extra-files parser in each project", () => {
+    runCopies(`
+        const extra = await import("typescript-eslint-parser-for-extra-files");
+        fs.symlinkSync(${JSON.stringify(path.resolve("node_modules"))}, path.join(dir, "node_modules"), "dir");
+        const source = (type) => '<script ' + ${JSON.stringify(svelteVersion.gte(5) ? "module" : 'context="module"')} + ' lang="ts">export const count: ' + type + ' = null!;</script>';
+        const code = 'import { count } from "./Foo.svelte"; export const x = count;';
+        fs.writeFileSync(foo, source("number"));
+        fs.writeFileSync(path.join(dir, "app.ts"), code);
+        for (const name of ["app", "plugin"]) {
+          fs.writeFileSync(path.join(dir, "tsconfig." + name + ".json"), JSON.stringify({
+            compilerOptions: { module: "ESNext", moduleResolution: "Bundler", types: [], strict: true },
+            include: name === "app" ? ["Foo.svelte", "app.ts"] : ["Foo.svelte"],
+          }));
+        }
+        const opts = { project: "./tsconfig.app.json", tsconfigRootDir: dir, extraFileExtensions: [".svelte"], disallowAutomaticSingleRunInference: true };
+        function read() {
+          const { services, ast } = extra.parseForESLint(code, { ...opts, filePath: path.join(dir, "app.ts") });
+          const checker = services.program.getTypeChecker();
+          const id = ast.body[1].declaration.declarations[0].id;
+          return checker.typeToString(checker.getTypeAtLocation(services.esTreeNodeToTSNodeMap.get(id)));
+        }
+        assert.equal(read(), "number");
+        fs.writeFileSync(foo, source("string"));
+        plugin.parseForESLint(source("string"), { ...opts, parser: extra, filePath: foo, project: "./tsconfig.plugin.json" });
+        app.parseForESLint(source("string"), { ...opts, parser: extra, filePath: foo });
+        assert.equal(read(), "string");
+    `);
+  });
+
   it("uses the TypeScript parser that only a later copy reaches", () => {
     editCopy(
       "ts-sys-hook.ts",
       "if (fallbackParserOptions !== undefined) return fallbackParserOptions;",
-      "if (fallbackParserOptions === undefined) return null;",
+      "if (fallbackParserOptions === undefined) return [];",
     );
     runCopies(`
         assert.equal(ts.sys.fileExists(foo + ".ts"), true);

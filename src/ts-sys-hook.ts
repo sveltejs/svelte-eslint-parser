@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import { createRequire } from "module";
 import { fileURLToPath } from "url";
+import * as util from "util";
 import { isMainThread } from "worker_threads";
 import type { NormalizedParserOptions } from "./parser/parser-options.js";
 import { normalizeParserOptions } from "./parser/parser-options.js";
@@ -40,8 +41,10 @@ interface TranslationEntry {
   // Set when the component was parsed, not only read by TypeScript. This also
   // keeps an unsaved buffer, so it is used whatever the current options are.
   primed: boolean;
-  // The Svelte version of the copy that was asked first for the translation.
-  svelte: string;
+  // The copy that was asked first for the translation, and what in its options
+  // changes it. See `getTranslationOptionsKey`.
+  copy: ParserCopy;
+  optionsKey: string;
   // `null` means "no virtual translation at this mtime" — a negative cache
   // so unsupported `.svelte` files don't pay a full Svelte parse on every read.
   virtualCode: string | null;
@@ -63,6 +66,7 @@ interface TsLike {
 interface ProjectServiceLike {
   openClientFile: (...args: unknown[]) => unknown;
   getScriptInfo: (fileName: string) => ScriptInfoLike | undefined;
+  reloadProjects?: () => void;
 }
 
 interface ScriptInfoLike {
@@ -81,6 +85,9 @@ const SVELTE_COMPANION_SUFFIX = ".svelte.ts";
 // fallbacks after the original target makes it resolve like a relative
 // `./X.svelte` import, while a real `X.d.svelte.ts` still wins. Each field's
 // subpath keys start with its own prefix.
+// The names a `project` tsconfig file usually has.
+const TSCONFIG_FILE = /^[jt]sconfig\b.*\.json$/iu;
+
 const SUBPATH_FIELDS = [
   ["imports", "#"],
   ["exports", "."],
@@ -102,7 +109,7 @@ interface ParserCopy {
   /** The options of its latest parse. */
   activeParserOptions: NormalizedParserOptions | null;
   /** The options for a translation that is requested before its first parse. */
-  getFallbackParserOptions: () => NormalizedParserOptions | null;
+  getFallbackParserOptions: () => NormalizedParserOptions[];
 }
 
 /**
@@ -124,8 +131,22 @@ interface HookState {
   // `.svelte` paths whose companion TypeScript has read. Only those companions
   // need a refresh after a parse. Keys come from `fileKey`.
   servedCompanions: Map<string, ServedCode>;
-  // The `.svelte` sources `OWN_TRANSLATION_PARSER` has read.
-  ownTranslationSources: Map<string, ServedCode>;
+  // The `.svelte` sources the programs of `OWN_TRANSLATION_PARSER` have read
+  // since the last refresh. An empty set means a refresh no program has read
+  // yet. Keys come from `fileKey`.
+  ownTranslationReads: Map<string, Set<string>>;
+  // The latest linted source of each component, with the mtime it was linted
+  // at, so those programs see an unsaved buffer too. Keys come from `fileKey`.
+  ownLintedSources: Map<string, { mtimeMs: number; source: string }>;
+  // The component whose own reads are not counted in `ownTranslationReads`.
+  // See `ignoreOwnTranslationReads`.
+  ownReadsIgnoredKey: string | null;
+  // The companions each copy of typescript-estree has read into its watch
+  // programs, with the code it last read or was told about, by the folder of
+  // that copy. Keys come from `fileKey`.
+  watchProgramReads: Map<string, Map<string, string>>;
+  // The tsconfig files each copy of typescript-estree has read, by its folder.
+  watchProgramConfigs: Map<string, Set<string>>;
   patchedSysObjects: WeakSet<object>;
   patchedProjectServicePrototypes: WeakSet<object>;
   // Project services typescript-eslint has used, seen through `openClientFile`.
@@ -157,7 +178,11 @@ const state: HookState = ((globalThis as Record<symbol, HookState | undefined>)[
   copies: [],
   translations: new Map(),
   servedCompanions: new Map(),
-  ownTranslationSources: new Map(),
+  ownTranslationReads: new Map(),
+  ownLintedSources: new Map(),
+  ownReadsIgnoredKey: null,
+  watchProgramReads: new Map(),
+  watchProgramConfigs: new Map(),
   patchedSysObjects: new WeakSet(),
   patchedProjectServicePrototypes: new WeakSet(),
   projectServices: new Set(),
@@ -173,7 +198,10 @@ const state: HookState = ((globalThis as Record<symbol, HookState | undefined>)[
 const {
   translations,
   servedCompanions,
-  ownTranslationSources,
+  ownTranslationReads,
+  ownLintedSources,
+  watchProgramReads,
+  watchProgramConfigs,
   patchedSysObjects,
   patchedProjectServicePrototypes,
   projectServices,
@@ -185,7 +213,7 @@ let verbose = false;
 /** The reader for every project service. They are all refreshed together. */
 export const PROJECT_SERVICES = "projectServices";
 
-let fallbackParserOptions: NormalizedParserOptions | null | undefined,
+let fallbackParserOptions: NormalizedParserOptions[] | undefined,
   caseSensitiveFileSystem: boolean | undefined;
 const thisCopy: ParserCopy = {
   svelte: compilerVersion,
@@ -288,7 +316,8 @@ export function primeTranslationCache(
     mtimeMs,
     virtualCode,
     primed: true,
-    svelte: thisCopy.svelte,
+    copy: thisCopy,
+    optionsKey: getTranslationOptionsKey(thisCopy),
   });
   state.primeStoredCount++;
 }
@@ -553,41 +582,108 @@ function startRefresh(
 export function getCompanionToRefresh(
   sveltePath: string,
   reader: unknown,
-): { filePath: string; code: string } | null {
-  if (!state.installed) return null;
+): { filePath: string; code: string; wasMissing: boolean } | null {
+  const served = getServedCompanionCode(sveltePath);
+  if (!served) return null;
   const key = fileKey(sveltePath);
-  if (!servedCompanions.has(key)) return null;
-  const companionPath = `${sveltePath}.ts`;
-  if (realFileExists(companionPath)) return null;
-  const code = translateOnDemand(sveltePath);
-  if (code === null || !startRefresh(servedCompanions, key, code, reader)) {
-    return null;
-  }
-  return { filePath: companionPath, code };
+  // TypeScript found no companion the first time, e.g. as the component did
+  // not parse. Its programs keep that failed resolution.
+  const wasMissing = servedCompanions.get(key)!.code === MISSING_COMPANION;
+  if (!startRefresh(servedCompanions, key, served.code, reader)) return null;
+  return { ...served, wasMissing };
 }
 
 /**
- * The `X.svelte.tsx` path to refresh in the programs of `OWN_TRANSLATION_PARSER`,
- * or `null` when they have the saved source of `sveltePath`.
+ * The companion TypeScript has looked for, for `sveltePath`, with its current
+ * virtual code, or `null` when there is none.
+ */
+export function getServedCompanionCode(
+  sveltePath: string,
+): { filePath: string; code: string } | null {
+  if (!state.installed) return null;
+  if (!servedCompanions.has(fileKey(sveltePath))) return null;
+  const companionPath = `${sveltePath}.ts`;
+  const code = translateCompanion(companionPath);
+  return code === null ? null : { filePath: companionPath, code };
+}
+
+// The served code of a companion TypeScript looked for and did not find.
+const MISSING_COMPANION = "";
+
+/** Remember that TypeScript looked for the companion of an existing component and did not find it. */
+function recordMissingCompanion(companionPath: string): void {
+  const sveltePath = companionPath.slice(0, -".ts".length);
+  const key = fileKey(sveltePath);
+  if (
+    servedCompanions.has(key) ||
+    !realFileExists(sveltePath) ||
+    // Real modules and a package's own declarations win. See `translateCompanion`.
+    realFileExists(`${sveltePath}.js`) ||
+    realFileExists(`${sveltePath}.d.ts`)
+  ) {
+    return;
+  }
+  servedCompanions.set(key, {
+    code: MISSING_COMPANION,
+    revision: 0,
+    refreshed: new Map(),
+  });
+}
+
+/**
+ * The `X.svelte.tsx` path to refresh in the programs of `OWN_TRANSLATION_PARSER`
+ * after `source`, the linted source of `sveltePath`, or `null` when every
+ * program that read the component has read `source`.
  *
  * That parser only tells TypeScript about changes to the linted `X.svelte`,
  * while importers resolve to its separate `X.svelte.tsx`.
  */
 export function getOwnTranslationToRefresh(
   sveltePath: string,
-  reader: unknown,
+  source: string,
 ): string | null {
   if (!state.installed) return null;
   const key = fileKey(sveltePath);
-  if (!ownTranslationSources.has(key)) return null;
-  const source = readUtf8(sveltePath);
-  if (
-    source === null ||
-    !startRefresh(ownTranslationSources, key, source, reader)
-  ) {
-    return null;
-  }
+  const mtimeMs = statMtimeMs(sveltePath);
+  if (mtimeMs !== null) ownLintedSources.set(key, { mtimeMs, source });
+  const reads = ownTranslationReads.get(key);
+  // No program holds the component yet.
+  if (reads === undefined) return null;
+  if (reads.size === 1 && reads.has(source)) return null;
+  // Refresh again until a program reads the component. That parser reads its
+  // own buffer instead when the component is its current file.
+  reads.clear();
   return `${sveltePath}.tsx`;
+}
+
+/**
+ * Stop or start counting the reads of `sveltePath` in `ownTranslationReads`.
+ *
+ * The programs of `OWN_TRANSLATION_PARSER` also read a component in `include`
+ * as their own root file, which tells nothing about its `X.svelte.tsx`. They
+ * read it while the component is parsed and refreshed, so those reads are not
+ * counted.
+ */
+export function ignoreOwnTranslationReads(sveltePath: string | null): void {
+  state.ownReadsIgnoredKey = sveltePath === null ? null : fileKey(sveltePath);
+}
+
+/** What `OWN_TRANSLATION_PARSER` reads for a `.svelte` path: the latest linted source when it is not saved over. */
+function readForOwnTranslation(
+  filePath: string,
+  readFile: () => string | undefined,
+): string | undefined {
+  const key = fileKey(filePath);
+  const linted = ownLintedSources.get(key);
+  const text =
+    linted !== undefined && linted.mtimeMs === statMtimeMs(filePath)
+      ? linted.source
+      : readFile();
+  if (text === undefined || key === state.ownReadsIgnoredKey) return text;
+  const reads = ownTranslationReads.get(key);
+  if (reads) reads.add(text);
+  else ownTranslationReads.set(key, new Set([text]));
+  return text;
 }
 
 /**
@@ -598,11 +694,20 @@ export function getOwnTranslationToRefresh(
  * it is reloaded through the hooked `ts.sys.readFile` instead. Opening it as
  * a client file would move it out of the configured project.
  */
-export function reloadCompanionInProjectServices(companionPath: string): void {
+export function reloadCompanionInProjectServices(
+  companionPath: string,
+  wasMissing: boolean,
+): void {
   for (const ref of projectServices) {
     const service = ref.deref();
     if (!service) {
       projectServices.delete(ref);
+      continue;
+    }
+    if (wasMissing) {
+      // The projects keep the failed resolution, and the companion has no
+      // script info yet. This is rare: a component fixed after it was imported.
+      service.reloadProjects?.();
       continue;
     }
     const info = service.getScriptInfo(companionPath);
@@ -643,29 +748,41 @@ function readUtf8(filePath: string): string | null {
 /** The TypeScript parser that typescript-eslint uses for `.ts` files, if found. */
 export function getTypeScriptParser():
   NormalizedParserOptions["parser"] | null {
-  return getFallbackParserOptions()?.parser ?? null;
+  const [options] = getFallbackParserOptions();
+  return options ? getParserForLang("ts", options.parser) : null;
 }
 
-/** Fallback options for translations requested before the first `.svelte` parse. */
-function getFallbackParserOptions(): NormalizedParserOptions | null {
+/**
+ * Fallback options for translations requested before the first `.svelte`
+ * parse, one for each parser copy, the newest directly reachable one first.
+ */
+function getFallbackParserOptions(): NormalizedParserOptions[] {
   if (fallbackParserOptions !== undefined) return fallbackParserOptions;
+  const parsers: unknown[] = [];
   try {
-    fallbackParserOptions = normalizeParserOptions({
-      parser: loadNewestModule("@typescript-eslint/parser"),
-    });
+    parsers.push(loadNewestModule("@typescript-eslint/parser"));
   } catch {
     // The parser may only be reachable through `typescript-eslint`.
-    const [parser] = loadModuleCopies<NormalizedParserOptions["parser"]>(
-      "@typescript-eslint/parser",
-      ["typescript-eslint"],
-    );
-    fallbackParserOptions = parser ? normalizeParserOptions({ parser }) : null;
   }
+  // A copy may fail to parse what another one parses, e.g. with an older
+  // TypeScript.
+  for (const parser of loadModuleCopies("@typescript-eslint/parser", [
+    "typescript-eslint",
+  ])) {
+    if (!parsers.includes(parser)) parsers.push(parser);
+  }
+  // As the documented language map does, so a JavaScript component is not
+  // typed before the first parse and then left untyped after it.
+  fallbackParserOptions = parsers.map((parser) =>
+    normalizeParserOptions({ parser: { ts: parser, typescript: parser } }),
+  );
   return fallbackParserOptions;
 }
 
-// A `<script lang="ts">` or `<script lang="typescript">`.
-const TS_SCRIPT = /<script\b[^>]*\slang\s*=\s*["']?(?:ts|typescript)\b/iu;
+// A `<script lang="ts">` or `<script lang="typescript">`. Other attributes,
+// such as `generics`, can hold a `>` in quotes.
+const TS_SCRIPT =
+  /<script\b(?:[^"'>]|"[^"]*"|'[^']*')*?\slang\s*=\s*["']?(?:ts|typescript)\b/iu;
 
 function translateWith(
   copy: ParserCopy,
@@ -673,32 +790,91 @@ function translateWith(
   source: string,
 ): string | null {
   const active = copy.activeParserOptions;
-  const options = active ?? copy.getFallbackParserOptions();
-  if (!options) return null;
-  const virtualCode = copy.translate(filePath, source, options);
-  if (virtualCode !== null || !active || !TS_SCRIPT.test(source)) {
-    return virtualCode;
+  for (const options of active ? [active] : copy.getFallbackParserOptions()) {
+    const virtualCode = copy.translate(filePath, source, options);
+    if (virtualCode !== null) return virtualCode;
   }
+  if (!active || !TS_SCRIPT.test(source)) return null;
   // The latest parse may have used options for JavaScript only, e.g. from
   // another config block. A TypeScript component still needs a TypeScript parser.
-  const typed = copy.getFallbackParserOptions();
-  return typed ? copy.translate(filePath, source, typed) : null;
+  for (const options of copy.getFallbackParserOptions()) {
+    const virtualCode = copy.translate(filePath, source, options);
+    if (virtualCode !== null) return virtualCode;
+  }
+  return null;
+}
+
+/**
+ * What in the options of `copy` changes a translation, besides the script
+ * parser. Two workspaces can use the same copy with another runes setting.
+ */
+function getTranslationOptionsKey(copy: ParserCopy): string {
+  const options = copy.activeParserOptions;
+  if (!options) return "";
+  // Spread through, though not part of the typed interface. Without it, each
+  // component reads its own `svelte.config.js`.
+  const configRunes = (
+    options as { svelteConfig?: { compilerOptions?: { runes?: unknown } } }
+  ).svelteConfig?.compilerOptions?.runes;
+  return JSON.stringify([
+    options.svelteFeatures?.runes,
+    typeof configRunes === "function" ? "function" : configRunes,
+  ]);
+}
+
+// The version of the Svelte that each folder resolves, or `null`.
+const svelteVersionByFolder = new Map<string, string | null>();
+
+function getSvelteVersionOf(folder: string): string | null {
+  let version = svelteVersionByFolder.get(folder);
+  if (version !== undefined) return version;
+  version = null;
+  try {
+    const packageJsonPath = createRequire(path.join(folder, "_.js")).resolve(
+      "svelte/package.json",
+    );
+    const packageJson: unknown = JSON.parse(readUtf8(packageJsonPath) ?? "");
+    if (isRecord(packageJson) && typeof packageJson.version === "string") {
+      version = packageJson.version;
+    }
+  } catch {
+    // No Svelte there.
+  }
+  svelteVersionByFolder.set(folder, version);
+  return version;
+}
+
+/**
+ * The copies to translate `filePath` with, in order: first those with the
+ * Svelte that the component's folder resolves, as the latest parse can be in
+ * another workspace. An older Svelte can translate a component it does not
+ * fully understand, such as one with runes.
+ */
+function getCopiesFor(filePath: string): ParserCopy[] {
+  // Before `installTsSysHook`, only this copy uses the state.
+  const copies = state.copies.length ? state.copies : [thisCopy];
+  if (copies.length === 1) return copies;
+  const version = getSvelteVersionOf(path.dirname(filePath));
+  const matching = copies.filter((copy) => copy.svelte === version);
+  if (!matching.length || matching.length === copies.length) return copies;
+  return [...matching, ...copies.filter((copy) => copy.svelte !== version)];
 }
 
 function translateOnDemand(filePath: string): string | null {
-  // Before `installTsSysHook`, only this copy uses the state.
-  const copies = state.copies.length ? state.copies : [thisCopy];
+  const copies = getCopiesFor(filePath);
 
   const mtimeMs = statMtimeMs(filePath);
   if (mtimeMs === null) return null;
 
   const key = fileKey(filePath);
-  const { svelte } = copies[0];
+  const copy = copies[0];
+  const optionsKey = getTranslationOptionsKey(copy);
   const cached = translations.get(key);
   if (
     cached?.mtimeMs === mtimeMs &&
-    // Another Svelte compiler can give another translation.
-    (cached.primed || cached.svelte === svelte)
+    // Another copy or other options can give another translation.
+    (cached.primed ||
+      (cached.copy === copy && cached.optionsKey === optionsKey))
   ) {
     return cached.virtualCode;
   }
@@ -708,13 +884,19 @@ function translateOnDemand(filePath: string): string | null {
   if (svelteSource !== null) {
     // A copy can have options for JavaScript only, an older Svelte compiler, or
     // no TypeScript parser. Another one may still translate the component.
-    for (const copy of copies) {
-      virtualCode = translateWith(copy, filePath, svelteSource);
+    for (const candidate of copies) {
+      virtualCode = translateWith(candidate, filePath, svelteSource);
       if (virtualCode !== null) break;
     }
   }
   // Store the outcome — including `null` — to negative-cache failed translations.
-  translations.set(key, { mtimeMs, virtualCode, primed: false, svelte });
+  translations.set(key, {
+    mtimeMs,
+    virtualCode,
+    primed: false,
+    copy,
+    optionsKey,
+  });
   return virtualCode;
 }
 
@@ -726,8 +908,9 @@ const OWN_TRANSLATION_PARSER = "typescript-eslint-parser-for-extra-files";
 /** Whether the script parser in `options` is `OWN_TRANSLATION_PARSER`. */
 export function usesOwnTranslationParser(
   options: NormalizedParserOptions,
+  lang: string | undefined,
 ): boolean {
-  const parser = getParserForLang("ts", options.parser) as unknown;
+  const parser = getParserForLang(lang, options.parser) as unknown;
   if (typeof parser === "string") {
     return parser.includes(OWN_TRANSLATION_PARSER);
   }
@@ -749,8 +932,8 @@ export function usesOwnTranslationParser(
  * `ts.sys` call two or three frames above this file's frames, so look there.
  * Only called for `package.json`, `.svelte` and companion paths.
  */
-function isCalledByOwnTranslationParser(): boolean {
-  return captureCallers().some(
+function isCalledByOwnTranslationParser(callers = captureCallers()): boolean {
+  return callers.some(
     ({ file }) =>
       file !== null && getPackageName(file) === OWN_TRANSLATION_PARSER,
   );
@@ -765,6 +948,108 @@ function isReadForModuleResolution(): boolean {
   return captureCallers().some(({ name }) => name === "getPackageJsonInfo");
 }
 
+// The files of typescript-estree that create its `project` watch programs, in
+// its versions 6 and later, and before.
+const WATCH_PROGRAM_FILES = [
+  "getWatchProgramsForProjects.js",
+  "createWatchProgram.js",
+].map((name) => path.join("typescript-estree", "dist", "create-program", name));
+
+/** The folder of the copy of typescript-estree whose watch program calls `ts.sys`, or `null`. */
+function getWatchProgramCopy(callers: Caller[]): string | null {
+  for (const { file } of callers) {
+    if (file === null) continue;
+    for (const watchProgramFile of WATCH_PROGRAM_FILES) {
+      if (file.endsWith(watchProgramFile)) {
+        return `${file.slice(0, -watchProgramFile.length)}typescript-estree`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * The copies of typescript-estree, other than `ownCopy`, whose watch programs
+ * read an older code of the companion of `sveltePath`, with the tsconfig files
+ * they have read. They are then counted as told about `code`.
+ *
+ * A component linted with one copy of `@typescript-eslint/parser` only tells
+ * the watch programs of its own copy. Another copy, such as the one of an app
+ * that imports a component of a library, keeps the old code.
+ */
+export function getWatchProgramCopiesToRefresh(
+  sveltePath: string,
+  code: string,
+  ownCopy: string | null,
+): { copy: string; configs: string[] }[] {
+  const reads = watchProgramReads.get(fileKey(sveltePath));
+  if (!reads) return [];
+  const copies: { copy: string; configs: string[] }[] = [];
+  for (const [copy, read] of reads) {
+    if (read === code || copy === ownCopy) continue;
+    reads.set(copy, code);
+    copies.push({ copy, configs: [...(watchProgramConfigs.get(copy) ?? [])] });
+  }
+  return copies;
+}
+
+const parserCopies = new WeakMap<object, string | null>();
+
+/** The folder of the copy of typescript-estree that `parser` uses, or `null` when unknown. */
+export function getTypeScriptEstreeCopy(parser: unknown): string | null {
+  if (!parser || typeof parser !== "object") return null;
+  const known = parserCopies.get(parser);
+  if (known !== undefined) return known;
+  let copy: string | null = null;
+  // The parser of `typescript-eslint` is a new object with the same function.
+  const parseForESLint = (parser as { parseForESLint?: unknown })
+    .parseForESLint;
+  const cache = createRequire(import.meta.url).cache ?? {};
+  for (const [file, cached] of Object.entries(cache)) {
+    const exports: unknown = cached?.exports;
+    if (
+      exports !== parser &&
+      (typeof parseForESLint !== "function" ||
+        (exports as { parseForESLint?: unknown } | undefined)
+          ?.parseForESLint !== parseForESLint)
+    ) {
+      continue;
+    }
+    try {
+      const entry = createRequire(file).resolve(
+        "@typescript-eslint/typescript-estree",
+      );
+      const folder = `${path.sep}typescript-estree${path.sep}`;
+      copy = entry.slice(0, entry.lastIndexOf(folder) + folder.length - 1);
+    } catch {
+      // Not typescript-eslint's parser.
+    }
+    break;
+  }
+  parserCopies.set(parser, copy);
+  return copy;
+}
+
+/** Remember what a watch program of a copy of typescript-estree has read. */
+function recordWatchProgramRead(
+  filePath: string,
+  callers: Caller[],
+  companionCode: string | null,
+): void {
+  const copy = getWatchProgramCopy(callers);
+  if (copy === null) return;
+  if (companionCode === null) {
+    const configs = watchProgramConfigs.get(copy);
+    if (configs) configs.add(filePath);
+    else watchProgramConfigs.set(copy, new Set([filePath]));
+    return;
+  }
+  const key = fileKey(filePath.slice(0, -".ts".length));
+  const reads = watchProgramReads.get(key);
+  if (reads) reads.set(copy, companionCode);
+  else watchProgramReads.set(key, new Map([[copy, companionCode]]));
+}
+
 // A frame without `Error.prepareStackTrace`: `at fn (file:1:2)` or `at file:1:2`.
 const STACK_FRAME = /\bat (?:async )?(?:(\S+) \()?([^()]+):\d+:\d+\)?$/u;
 
@@ -774,14 +1059,38 @@ interface Caller {
   name: string | null;
 }
 
+// The frames to read: this file's frames and the callers above them.
+const CALLER_FRAMES = 20;
+
 /** The current stack, with room for the callers above this file's frames. */
 function captureCallers(): Caller[] {
+  // Node.js 22.9 and later. It changes no global setting, and works with
+  // `--frozen-intrinsics` too. Read here, not at import, for browser builds.
+  // eslint-disable-next-line n/no-unsupported-features/node-builtins -- checked below, with a fallback
+  const { getCallSites } = util as {
+    getCallSites?: (
+      frameCount: number,
+      options: { sourceMap: boolean },
+    ) => { scriptName: string; functionName: string }[];
+  };
+  if (typeof getCallSites === "function") {
+    try {
+      return getCallSites(CALLER_FRAMES, { sourceMap: false }).map(
+        ({ scriptName, functionName }) => ({
+          file: scriptName || null,
+          name: functionName || null,
+        }),
+      );
+    } catch {
+      // Fall back to the stack below.
+    }
+  }
   const { stackTraceLimit } = Error;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- only put back
   const prepareStackTrace = Error.prepareStackTrace;
   let changed = false;
   try {
-    Error.stackTraceLimit = 20;
+    Error.stackTraceLimit = CALLER_FRAMES;
     changed = true;
   } catch {
     // `--frozen-intrinsics` makes it read-only. The default limit of 10 still
@@ -852,8 +1161,11 @@ function readPackageName(packageJsonPath: string): string | null {
 }
 
 /** The virtual code to serve for a probed `X.svelte.ts` path, or `null` to fall through. */
-function getServedCompanion(companionPath: string): string | null {
-  if (!isCalledByOwnTranslationParser()) {
+function getServedCompanion(
+  companionPath: string,
+  callers = captureCallers(),
+): string | null {
+  if (!isCalledByOwnTranslationParser(callers)) {
     return translateCompanion(companionPath);
   }
   // A real module still hides the component from that parser's `X.svelte.tsx`.
@@ -882,17 +1194,17 @@ function patchTsSys(sys: TsLike["sys"]): void {
         // reach the hook, which is what the exit-time check asks.
         state.svelteReadFileCount++;
         if (isCalledByOwnTranslationParser()) {
-          const text = originalReadFile(filePath, encoding);
-          if (text !== undefined) {
-            recordServedCode(ownTranslationSources, fileKey(filePath), text);
-          }
-          return text;
+          return readForOwnTranslation(filePath, () =>
+            originalReadFile(filePath, encoding),
+          );
         }
         const virtual = translateOnDemand(filePath);
         if (virtual !== null) return virtual;
       } else if (filePath.endsWith(SVELTE_COMPANION_SUFFIX)) {
-        const virtual = getServedCompanion(filePath);
+        const callers = captureCallers();
+        const virtual = getServedCompanion(filePath, callers);
         if (virtual !== null) {
+          recordWatchProgramRead(filePath, callers, virtual);
           state.svelteReadFileCount++;
           recordServedCode(
             servedCompanions,
@@ -901,6 +1213,8 @@ function patchTsSys(sys: TsLike["sys"]): void {
           );
           return virtual;
         }
+      } else if (TSCONFIG_FILE.test(path.basename(filePath))) {
+        recordWatchProgramRead(filePath, captureCallers(), null);
       } else if (path.basename(filePath) === "package.json") {
         const packageJsonText = originalReadFile(filePath, encoding);
         return packageJsonText === undefined || !isReadForModuleResolution()
@@ -921,13 +1235,18 @@ function patchTsSys(sys: TsLike["sys"]): void {
     const originalFileExists = sys.fileExists.bind(sys);
     sys.fileExists = (filePath: string) => {
       if (
-        typeof filePath === "string" &&
-        filePath.endsWith(SVELTE_COMPANION_SUFFIX) &&
-        getServedCompanion(filePath) !== null
+        typeof filePath !== "string" ||
+        !filePath.endsWith(SVELTE_COMPANION_SUFFIX)
       ) {
-        return true;
+        return originalFileExists(filePath);
       }
-      return originalFileExists(filePath);
+      const callers = captureCallers();
+      if (getServedCompanion(filePath, callers) !== null) return true;
+      const exists = originalFileExists(filePath);
+      if (!exists && !isCalledByOwnTranslationParser(callers)) {
+        recordMissingCompanion(filePath);
+      }
+      return exists;
     };
   }
 
@@ -938,14 +1257,19 @@ function patchTsSys(sys: TsLike["sys"]): void {
   if (typeof sys.realpath === "function") {
     const originalRealpath = sys.realpath.bind(sys);
     sys.realpath = (filePath: string) => {
-      if (
-        typeof filePath === "string" &&
-        filePath.endsWith(SVELTE_COMPANION_SUFFIX) &&
-        !realFileExists(filePath)
-      ) {
-        const sveltePath = filePath.slice(0, -".ts".length);
+      // The same for the virtual `X.svelte.tsx` of `OWN_TRANSLATION_PARSER`.
+      const extension =
+        typeof filePath !== "string"
+          ? null
+          : filePath.endsWith(SVELTE_COMPANION_SUFFIX)
+            ? ".ts"
+            : filePath.endsWith(".svelte.tsx")
+              ? ".tsx"
+              : null;
+      if (extension !== null && !realFileExists(filePath)) {
+        const sveltePath = filePath.slice(0, -extension.length);
         if (realFileExists(sveltePath)) {
-          return `${originalRealpath(sveltePath)}.ts`;
+          return `${originalRealpath(sveltePath)}${extension}`;
         }
       }
       return originalRealpath(filePath);
@@ -1092,7 +1416,11 @@ export function installTsSysHook(): void {
 export function _resetTranslationCacheForTesting(): void {
   translations.clear();
   servedCompanions.clear();
-  ownTranslationSources.clear();
+  ownTranslationReads.clear();
+  ownLintedSources.clear();
+  watchProgramReads.clear();
+  watchProgramConfigs.clear();
+  state.ownReadsIgnoredKey = null;
   projectServices.clear();
   state.knownProjectServices = new WeakSet();
   for (const copy of state.copies) copy.activeParserOptions = null;

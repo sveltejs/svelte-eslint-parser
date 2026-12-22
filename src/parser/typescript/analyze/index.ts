@@ -37,7 +37,7 @@ const RE_JSDOC_TYPE_TAG = /(?:^|[\s*])@type\s*\{/u;
 export type AnalyzeTypeScriptContext = {
   slots: Set<SvelteHTMLElement>;
   /** The events the template forwards. The value is `true` if only DOM elements forward it. */
-  forwardedEvents: ReadonlyMap<string, boolean>;
+  forwardedEvents: ReadonlyMap<string, ReadonlySet<string | null>>;
   svelteParseContext: SvelteParseContext;
   /** Source range of the instance `<script>` content; the virtual code concatenates both scripts. */
   instanceScriptRange?: [number, number] | null;
@@ -267,9 +267,25 @@ function* markInstanceExports(
 ): Iterable<TransformInfo> {
   for (const statement of getInstanceStatements(result, instanceScriptRange)) {
     if (
+      (statement.type === "ExportAllDeclaration" ||
+        (statement.type === "ExportNamedDeclaration" && statement.source)) &&
+      statement.exportKind !== "type"
+    ) {
+      // A re-export is not a module export of the component either.
+      yield {
+        node: statement,
+        transform: (ctx) => {
+          ctx.appendOriginal(statement.range[0]);
+          const start = ctx.script.length;
+          ctx.appendOriginal(statement.range[1]);
+          ctx.addCompanionBlank(start, ctx.script.length);
+        },
+      };
+      continue;
+    }
+    if (
       statement.type !== "ExportNamedDeclaration" ||
-      statement.exportKind === "type" ||
-      statement.source
+      statement.exportKind === "type"
     ) {
       continue;
     }

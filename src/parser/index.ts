@@ -186,6 +186,7 @@ function parseAsSvelte(
             instanceGenerics: ctx.instanceGenerics,
             insertedSemicolonIndexes: scripts.insertedSemicolonIndexes,
           },
+          code,
         )
       : parseScriptInSvelte(
           scripts.getCurrentVirtualCode(),

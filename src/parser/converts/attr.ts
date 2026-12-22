@@ -547,6 +547,30 @@ function isFunctionBindings(
   return !betweenText;
 }
 
+/**
+ * The DOM interface whose events `element` forwards with `on:name`, or `null`
+ * for a component, which forwards events of its own.
+ */
+function getEventTarget(
+  element: SvelteDirective["parent"]["parent"],
+  ctx: Context,
+): string | null {
+  if (element.type !== "SvelteElement") return null;
+  if (element.kind === "html") return "HTMLElement";
+  switch (ctx.elements.get(element)!.name) {
+    case "svelte:element":
+      return "HTMLElement";
+    case "svelte:window":
+      return "Window";
+    case "svelte:body":
+      return "HTMLBodyElement";
+    case "svelte:document":
+      return "Document";
+    default:
+      return null;
+  }
+}
+
 /** Convert for EventHandler Directive */
 function convertEventHandlerDirective(
   node: SvAST.DirectiveForExpression | Compiler.OnDirective,
@@ -562,15 +586,10 @@ function convertEventHandlerDirective(
     ...ctx.getConvertLocation(node),
   };
   if (!node.expression) {
-    const element = parent.parent;
-    const isNative =
-      element.type === "SvelteElement" &&
-      (element.kind === "html" ||
-        ctx.elements.get(element)!.name === "svelte:element");
-    ctx.forwardedEvents.set(
-      node.name,
-      isNative && ctx.forwardedEvents.get(node.name) !== false,
-    );
+    const target = getEventTarget(parent.parent, ctx);
+    const targets = ctx.forwardedEvents.get(node.name);
+    if (targets) targets.add(target);
+    else ctx.forwardedEvents.set(node.name, new Set([target]));
   }
   const typing = buildEventHandlerType(parent.parent, node.name, ctx);
   processDirective(node, directive, ctx, {
