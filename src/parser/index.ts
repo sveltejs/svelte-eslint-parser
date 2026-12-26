@@ -60,6 +60,7 @@ import {
   getFragmentFromRoot,
   getInstanceFromRoot,
   getInstanceScriptRange,
+  getModuleScriptRange,
 } from "./compat.js";
 import {
   hasRuneReference,
@@ -168,6 +169,12 @@ function parseAsSvelte(
     resultTemplate.svelteAst,
   );
 
+  const moduleScriptRange = getModuleScriptRange(resultTemplate.svelteAst);
+  const instanceScriptRange = getInstanceScriptRange(resultTemplate.svelteAst);
+  const scriptRanges = {
+    module: moduleScriptRange,
+    instance: instanceScriptRange,
+  };
   const scripts = ctx.sourceCode.scripts;
   let resultScript: ESLintExtendedProgram;
   try {
@@ -179,9 +186,8 @@ function parseAsSvelte(
           {
             slots: ctx.slots,
             svelteParseContext,
-            instanceScriptRange: getInstanceScriptRange(
-              resultTemplate.svelteAst,
-            ),
+            instanceScriptRange,
+            moduleScriptRange,
             instanceGenerics: ctx.instanceGenerics,
             insertedSemicolonIndexes: scripts.insertedSemicolonIndexes,
           },
@@ -216,14 +222,22 @@ function parseAsSvelte(
   sortNodes(ctx.comments);
   sortNodes(ctx.tokens);
   extractTokens(ctx);
-  analyzeStoreScope(resultScript.scopeManager!, svelteParseContext);
+  analyzeStoreScope(
+    resultScript.scopeManager!,
+    svelteParseContext,
+    scriptRanges,
+  );
   analyzeReactiveScope(resultScript.scopeManager!);
-  analyzeStoreScope(resultScript.scopeManager!, svelteParseContext); // for reactive vars
+  analyzeStoreScope(
+    resultScript.scopeManager!,
+    svelteParseContext,
+    scriptRanges,
+  ); // for reactive vars
   analyzeSnippetsScope(ctx.snippets, resultScript.scopeManager!);
   // Check it before the rune names are added as global variables.
   const runeReferenced =
     svelteParseContext.runes == null &&
-    hasRuneReference(resultScript.scopeManager!);
+    hasRuneReference(resultScript.scopeManager!, scriptRanges);
 
   // Add $$xxx variable
   addGlobalVariables(

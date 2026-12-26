@@ -45,6 +45,9 @@ export class RestoreContext {
   private readonly restoreExpressionProcesses: RestoreExpressionProcess<TSESTree.Expression>[] =
     [];
 
+  /** The names in the virtual code and their original names. */
+  private readonly renamedIdentifiers = new Map<string, string>();
+
   public constructor(code: string) {
     this.originalLocs = new LinesAndColumns(code);
   }
@@ -57,6 +60,10 @@ export class RestoreContext {
     process: RestoreExpressionProcess<T>,
   ): void {
     this.restoreExpressionProcesses.push(process as never);
+  }
+
+  public addRenamedIdentifier(newName: string, originalName: string): void {
+    this.renamedIdentifiers.set(newName, originalName);
   }
 
   public addOffset(offset: { original: number; dist: number }): void {
@@ -86,6 +93,7 @@ export class RestoreContext {
 
     restoreStatements(result, this.restoreStatementProcesses);
     restoreExpressions(result, this.restoreExpressionProcesses);
+    restoreIdentifierNames(result, this.renamedIdentifiers);
 
     // Adjust program node location
     const firstOffset = Math.min(
@@ -225,6 +233,65 @@ function restoreStatements(
         restoreStatementProcessesSet.delete(proc);
         break;
       }
+    }
+  }
+}
+
+/** Restore `{ $state: $state2 }` and `{ $state: $state2 = 1 }` to the shorthand property */
+function restoreShorthand(
+  node: TSESTree.Property,
+  renamedIdentifiers: ReadonlyMap<string, string>,
+) {
+  const { key, value } = node;
+  const target = value.type === "AssignmentPattern" ? value.left : value;
+  if (
+    key.type !== "Identifier" ||
+    target.type !== "Identifier" ||
+    renamedIdentifiers.get(target.name) !== key.name ||
+    // The value is only in the virtual code.
+    target.range[0] !== target.range[1]
+  ) {
+    return;
+  }
+  node.shorthand = true;
+  for (const restored of new Set([target, value])) {
+    restored.range = [
+      key.range[0],
+      restored === target ? key.range[1] : restored.range[1],
+    ];
+    restored.loc = {
+      start: { ...key.loc.start },
+      end: { ...(restored === target ? key.loc.end : restored.loc.end) },
+    };
+  }
+}
+
+/** Restore the names of the renamed identifiers */
+function restoreIdentifierNames(
+  result: TSESParseForESLintResult,
+  renamedIdentifiers: ReadonlyMap<string, string>,
+) {
+  if (!renamedIdentifiers.size) return;
+  traverseNodes(result.ast, {
+    visitorKeys: result.visitorKeys,
+    enterNode(node) {
+      if (node.type === "Property") {
+        restoreShorthand(node, renamedIdentifiers);
+      } else if (node.type === "Identifier") {
+        node.name = renamedIdentifiers.get(node.name) ?? node.name;
+      }
+    },
+    leaveNode() {
+      /* noop */
+    },
+  });
+  for (const token of result.ast.tokens || []) {
+    token.value = renamedIdentifiers.get(token.value) ?? token.value;
+  }
+  // e.g. `@param {typeof $state$_store1} a` in JSDoc
+  for (const comment of result.ast.comments || []) {
+    for (const [newName, originalName] of renamedIdentifiers) {
+      comment.value = comment.value.split(newName).join(originalName);
     }
   }
 }

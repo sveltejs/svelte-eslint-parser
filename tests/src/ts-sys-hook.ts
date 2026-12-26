@@ -1390,6 +1390,37 @@ describeSvelte5(
   },
 );
 
+describeSvelte5("props that use a store named like a rune", () => {
+  for (const [name, declaration] of [
+    ["a type", "let { item }: { item: typeof $state } = $props();"],
+    ["a default value", "let { item = $state } = $props();"],
+  ]) {
+    it(`gives importers the type of the store in ${name}`, () => {
+      const diagnostics = typeCheckConsumer(
+        `<script module lang="ts">
+  export const shared = $state({ a: 1 });
+</script>
+<script lang="ts">
+  import { writable } from "svelte/store";
+  const state = writable({ a: 1 });
+  ${declaration}
+</script>
+{item.a} {$state.a}`,
+        `type Item = NonNullable<import("svelte").ComponentProps<typeof Foo>["item"]>;
+const item: Item = { a: 2 };
+const a: number = item.a;
+void a;`,
+      );
+      assert.deepStrictEqual(
+        diagnostics.map((d) =>
+          ts.flattenDiagnosticMessageText(d.messageText, " "),
+        ),
+        [],
+      );
+    });
+  }
+});
+
 describe("imported component prop types, legacy (end-to-end type check)", () => {
   const LEGACY_COMPONENT = `<script lang="ts">
   export let value: string;
