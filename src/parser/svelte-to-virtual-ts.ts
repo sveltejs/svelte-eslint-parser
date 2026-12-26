@@ -62,13 +62,14 @@ export function svelteToVirtualTypeScript(
       inner,
       {
         slots: ctx.slots,
+        forwardedEvents: ctx.forwardedEvents,
         svelteParseContext,
         instanceScriptRange: getInstanceScriptRange(template.svelteAst),
         instanceGenerics: ctx.instanceGenerics,
         insertedSemicolonIndexes: scripts.insertedSemicolonIndexes,
       },
     );
-    return tsCtx.script;
+    return tsCtx.getCompanionScript();
   } catch {
     return null;
   }

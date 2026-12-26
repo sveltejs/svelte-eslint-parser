@@ -48,6 +48,30 @@ export class VirtualTypeScriptContext {
     this.consumedIndex = index;
   }
 
+  /** The ranges of the virtual code to leave out of the companion. */
+  private readonly companionBlanks: [number, number][] = [];
+
+  public addCompanionBlank(start: number, end: number): void {
+    this.companionBlanks.push([start, end]);
+  }
+
+  /**
+   * The code of the `X.svelte.ts` companion that the `ts.sys` hook serves to
+   * importers. The exports of the instance script are props and instance
+   * members, not exports of the module, so they are blanked out. The other
+   * positions stay the same.
+   */
+  public getCompanionScript(): string {
+    let script = this.script;
+    for (const [start, end] of this.companionBlanks) {
+      script =
+        script.slice(0, start) +
+        script.slice(start, end).replace(/[^\n\r]/gu, " ") +
+        script.slice(end);
+    }
+    return script;
+  }
+
   public appendVirtualScript(virtualFragment: string): void {
     const start = this.script.length;
     this.script += virtualFragment;

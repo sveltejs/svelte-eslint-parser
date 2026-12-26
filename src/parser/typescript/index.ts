@@ -1,3 +1,4 @@
+import { createRequire } from "module";
 import path from "path";
 import type * as ts from "typescript";
 import type { ESLintExtendedProgram } from "../index.js";
@@ -13,13 +14,21 @@ import {
   analyzeTypeScript,
   analyzeTypeScriptInSvelte,
 } from "./analyze/index.js";
+import { getParser } from "../resolve-parser.js";
 import { setParent } from "./set-parent.js";
 import type { TSESParseForESLintResult } from "./types.js";
 import {
   getCompanionToRefresh,
+  getOwnTranslationToRefresh,
+  getServedCompanionCode,
+  getTypeScriptEstreeCopy,
+  getTypeScriptParser,
+  getWatchProgramCopiesToRefresh,
+  ignoreOwnTranslationReads,
   primeTranslationCache,
-  rememberServedCompanion,
+  PROJECT_SERVICES,
   reloadCompanionInProjectServices,
+  usesOwnTranslationParser,
 } from "../../ts-sys-hook.js";
 import { getJavaScriptParserOptions } from "./javascript.js";
 
@@ -33,18 +42,46 @@ export function parseTypeScriptInSvelte(
   attrs: Record<string, string | undefined>,
   parserOptions: NormalizedParserOptions,
   context: AnalyzeTypeScriptContext,
+  svelteSource: string,
 ): ESLintExtendedProgram {
   const tsCtx = analyzeTypeScriptInSvelte(code, attrs, parserOptions, context);
+  // Without `project`, that parser only calls `@typescript-eslint/parser`.
+  const ownTranslation = Boolean(
+    parserOptions.project &&
+    usesOwnTranslationParser(parserOptions, attrs.lang),
+  );
 
   // Share the shim with the ts.sys hook so projectService reads hit a cache.
   if (parserOptions.filePath) {
-    primeTranslationCache(parserOptions.filePath, tsCtx.script);
+    primeTranslationCache(parserOptions.filePath, tsCtx.getCompanionScript());
     // Before the component's own parse, so when the program already holds the
     // companion, the component's rules see it current too, as in a component
     // that imports itself.
-    refreshCompanion(parserOptions.filePath, parserOptions);
+    refreshCompanion(parserOptions.filePath, parserOptions, ownTranslation);
   }
+  if (!ownTranslation || !parserOptions.filePath) {
+    return parseVirtualScript(tsCtx, attrs, parserOptions);
+  }
+  ignoreOwnTranslationReads(parserOptions.filePath);
+  try {
+    return parseVirtualScript(tsCtx, attrs, parserOptions);
+  } finally {
+    // After the component's own parse. See `refreshOwnTranslation`.
+    refreshOwnTranslation(
+      parserOptions.filePath,
+      svelteSource,
+      attrs,
+      parserOptions,
+    );
+    ignoreOwnTranslationReads(null);
+  }
+}
 
+function parseVirtualScript(
+  tsCtx: ReturnType<typeof analyzeTypeScriptInSvelte>,
+  attrs: Record<string, string | undefined>,
+  parserOptions: NormalizedParserOptions,
+): ESLintExtendedProgram {
   // Virtual scripts can be parsed repeatedly for the same file. In single-run
   // mode, typescript-eslint falls back to an isolated program on later calls,
   // losing project imports and compiler options.
@@ -118,21 +155,55 @@ function rememberProgram(result: ESLintExtendedProgram): void {
 function refreshCompanion(
   filePath: string,
   parserOptions: NormalizedParserOptions,
+  ownTranslation: boolean,
 ): void {
-  if (
-    parserOptions.projectService != null ||
-    parserOptions.EXPERIMENTAL_useProjectService != null
-  ) {
-    const companion = getCompanionToRefresh(filePath);
-    if (companion) {
-      reloadCompanionInProjectServices(companion.filePath);
-      rememberServedCompanion(filePath, companion.code);
-    }
-    return;
+  // Every project service that holds the companion, whatever the config of
+  // the component is. A `.ts` importer can use another config.
+  const forServices = getCompanionToRefresh(filePath, PROJECT_SERVICES);
+  if (forServices) {
+    reloadCompanionInProjectServices(
+      forServices.filePath,
+      forServices.wasMissing,
+    );
   }
-  if (parserOptions.project == null) return;
-  const companion = getCompanionToRefresh(filePath);
-  if (!companion) return;
+  // That parser resolves `./X.svelte` to its own translation, never to the
+  // companion. But the programs of typescript-eslint for `.ts` files can
+  // hold the companion. Do not ask that parser to parse it.
+  const parser = ownTranslation ? getTypeScriptParser() : parserOptions.parser;
+  // Each script parser can be another typescript-eslint, with its own programs.
+  // A parser named by a string is resolved from each copy of this package,
+  // which can reach another installation.
+  let reader: unknown = null;
+  // `false` turns type-aware parsing off.
+  if (parserOptions.project && parser) {
+    try {
+      reader = getParser({ lang: "ts" }, parser);
+    } catch {
+      // No such parser.
+    }
+  }
+  const companion =
+    reader === null ? null : getCompanionToRefresh(filePath, reader);
+  if (companion && parser) refreshInPrograms(companion, parserOptions, parser);
+  // Linted without `project`, the watch programs of `.ts` files can still
+  // hold the companion.
+  const served = companion ?? getServedCompanionCode(filePath);
+  if (served) {
+    refreshOtherCopies(
+      filePath,
+      served,
+      parserOptions,
+      reader === null ? null : getTypeScriptEstreeCopy(reader),
+    );
+  }
+}
+
+/** Parse the companion path, so typescript-eslint updates it in the programs of `parser`. */
+function refreshInPrograms(
+  companion: { filePath: string; code: string },
+  parserOptions: NormalizedParserOptions,
+  parser: NormalizedParserOptions["parser"],
+): void {
   // Parsing the companion path makes typescript-eslint fire the companion's
   // file watcher in every program that holds it, as it does for a linted file.
   // The companion is no tsconfig's root file, so typescript-eslint also looks
@@ -155,6 +226,7 @@ function refreshCompanion(
       { lang: "ts" },
       {
         ...parserOptions,
+        parser,
         ...(narrowed ?? { project: parserOptions.project }),
         filePath: companion.filePath,
         disallowAutomaticSingleRunInference: true,
@@ -165,11 +237,83 @@ function refreshCompanion(
     rememberProgram(result);
   } catch {
     // The refresh is best effort. Linting the component itself has succeeded.
-  } finally {
     // typescript-eslint fires the companion's watchers before it looks for a
-    // program, so they are told even when the parse throws. Retrying the same
-    // code would only redo that work on every parse.
-    rememberServedCompanion(filePath, companion.code);
+    // program, so they are told even when the parse throws.
+  }
+}
+
+/**
+ * Tell the watch programs of the copies of typescript-estree other than
+ * `ownCopy` that read the companion about its new code. See
+ * `getWatchProgramCopiesToRefresh`.
+ */
+function refreshOtherCopies(
+  filePath: string,
+  companion: { filePath: string; code: string },
+  parserOptions: NormalizedParserOptions,
+  ownCopy: string | null,
+): void {
+  for (const { copy, configs } of getWatchProgramCopiesToRefresh(
+    filePath,
+    companion.code,
+    ownCopy,
+  )) {
+    // The tsconfig files that copy has read. One of them holds the companion,
+    // and typescript-estree looks in the programs it has first, so the others
+    // are not rebuilt.
+    const projectOptions = toProjectOptions(configs);
+    if (!projectOptions) continue;
+    try {
+      const estree = createRequire(import.meta.url)(
+        path.join(copy, "dist", "index.js"),
+      ) as {
+        parseAndGenerateServices: (
+          code: string,
+          options: Record<string, unknown>,
+        ) => unknown;
+      };
+      // Like the parse of the companion above, it fires the companion's
+      // watchers in that copy.
+      estree.parseAndGenerateServices(companion.code, {
+        ...projectOptions,
+        filePath: companion.filePath,
+        // Spread through, though not part of the typed interface.
+        extraFileExtensions: (parserOptions as Record<string, unknown>)
+          .extraFileExtensions,
+        disallowAutomaticSingleRunInference: true,
+        loc: true,
+        range: true,
+      });
+    } catch {
+      // The refresh is best effort.
+    }
+  }
+}
+
+/**
+ * Let a parser with its own `X.svelte.tsx` translation read the component
+ * again. It never resolves `./X.svelte` to the companion.
+ *
+ * That parser tells TypeScript that the file it parses and the one it parsed
+ * before have changed. So this parse makes its next parse read the component
+ * again. That parser gives its current file's own text for the component, so
+ * this runs after the component's parse, not before.
+ */
+function refreshOwnTranslation(
+  filePath: string,
+  svelteSource: string,
+  attrs: Record<string, string | undefined>,
+  parserOptions: NormalizedParserOptions,
+): void {
+  const translationPath = getOwnTranslationToRefresh(filePath, svelteSource);
+  if (translationPath === null) return;
+  try {
+    parseScriptWithoutAnalyzeScope("export {};", attrs, {
+      ...parserOptions,
+      filePath: translationPath,
+    });
+  } catch {
+    // The refresh is best effort. Linting the component itself has succeeded.
   }
 }
 

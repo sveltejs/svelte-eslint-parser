@@ -61,6 +61,7 @@ function assertAnalysisRestores(
     parserOptions,
     {
       slots: new Set(),
+      forwardedEvents: new Map(),
       instanceScriptRange: getInstanceScriptRange(template.svelteAst),
       svelteParseContext: resolveSvelteParseContextForSvelte(
         null,
