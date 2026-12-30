@@ -178,6 +178,7 @@ function parseAsSvelte(
           parserOptions,
           {
             slots: ctx.slots,
+            forwardedEvents: ctx.forwardedEvents,
             svelteParseContext,
             instanceScriptRange: getInstanceScriptRange(
               resultTemplate.svelteAst,
@@ -185,6 +186,7 @@ function parseAsSvelte(
             instanceGenerics: ctx.instanceGenerics,
             insertedSemicolonIndexes: scripts.insertedSemicolonIndexes,
           },
+          code,
         )
       : parseScriptInSvelte(
           scripts.getCurrentVirtualCode(),

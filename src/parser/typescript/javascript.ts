@@ -79,6 +79,68 @@ export function getJavaScriptParserOptions(
     if (existing === originalSource) return source;
     return existing ?? getSourceFile(fileName, ...args);
   };
+  // Resolve imports to the same virtual files as the original program, such as
+  // `X.svelte.tsx` of typescript-eslint-parser-for-extra-files.
+  const fileExists = host.fileExists.bind(host);
+  host.fileExists = (fileName) => {
+    if (originalProgram.getSourceFile(fileName)) return true;
+    // TypeScript looks for `X.svelte.ts` first, which the `ts.sys` hook can serve.
+    if (
+      fileName.endsWith(".svelte.ts") &&
+      originalProgram.getSourceFile(`${fileName}x`)
+    ) {
+      return false;
+    }
+    return fileExists(fileName);
+  };
+  // A `package.json` target gets no implicit `.tsx` from TypeScript, so the
+  // copy cannot find `X.svelte.tsx` by itself. Reuse what the original program
+  // resolved instead, with TypeScript 5.3 or later.
+  const { getResolvedModule } = originalProgram as Partial<{
+    getResolvedModule: (
+      sourceFile: TS.SourceFile,
+      moduleName: string,
+      mode: TS.ResolutionMode,
+    ) => TS.ResolvedModuleWithFailedLookupLocations | undefined;
+  }>;
+  if (typeof getResolvedModule === "function") {
+    host.resolveModuleNameLiterals = (
+      moduleLiterals,
+      containingFile,
+      redirectedReference,
+      compilerOptions,
+      containingSourceFile,
+    ) => {
+      const originalFile = originalProgram.getSourceFile(containingFile);
+      return moduleLiterals.map((literal) => {
+        const mode = ts.getModeForUsageLocation(
+          containingSourceFile,
+          literal,
+          compilerOptions,
+        );
+        const reused =
+          originalFile &&
+          getResolvedModule.call(
+            originalProgram,
+            originalFile,
+            literal.text,
+            mode,
+          );
+        return (
+          reused ??
+          ts.resolveModuleName(
+            literal.text,
+            containingFile,
+            compilerOptions,
+            host,
+            undefined,
+            redirectedReference,
+            mode,
+          )
+        );
+      });
+    };
+  }
   const program = ts.createProgram({
     rootNames: originalProgram.getRootFileNames(),
     options,

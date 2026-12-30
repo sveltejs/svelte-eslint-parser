@@ -36,6 +36,8 @@ const RE_JSDOC_TYPE_TAG = /(?:^|[\s*])@type\s*\{/u;
 
 export type AnalyzeTypeScriptContext = {
   slots: Set<SvelteHTMLElement>;
+  /** The events the template forwards. The value is `true` if only DOM elements forward it. */
+  forwardedEvents: ReadonlyMap<string, ReadonlySet<string | null>>;
   svelteParseContext: SvelteParseContext;
   /** Source range of the instance `<script>` content; the virtual code concatenates both scripts. */
   instanceScriptRange?: [number, number] | null;
@@ -141,6 +143,7 @@ export function analyzeTypeScriptInSvelte(
   const scriptTransformers: TransformInfo[] = [
     ...analyzeReactiveScopes(result),
     ...legacyPropsTransformers,
+    ...markInstanceExports(result, context.instanceScriptRange ?? null),
   ];
   const renderTransformers: TransformInfo[] = [];
   const rootScopeTransformers: TransformInfo[] = [];
@@ -211,6 +214,7 @@ export function analyzeTypeScriptInSvelte(
     context.svelteParseContext,
     context.instanceScriptRange ?? null,
     context.instanceGenerics ?? null,
+    context.forwardedEvents,
   );
 
   return ctx;
@@ -251,6 +255,52 @@ export function analyzeTypeScript(
   ctx.appendOriginalToEnd();
 
   return ctx;
+}
+
+/**
+ * Mark the `export` of the declarations in the instance script, and its
+ * `export { a as b }`, to leave them out of the companion. See `getCompanionScript`.
+ */
+function* markInstanceExports(
+  result: TSESParseForESLintResult,
+  instanceScriptRange: [number, number] | null,
+): Iterable<TransformInfo> {
+  for (const statement of getInstanceStatements(result, instanceScriptRange)) {
+    if (
+      (statement.type === "ExportAllDeclaration" ||
+        (statement.type === "ExportNamedDeclaration" && statement.source)) &&
+      statement.exportKind !== "type"
+    ) {
+      // A re-export is not a module export of the component either.
+      yield {
+        node: statement,
+        transform: (ctx) => {
+          ctx.appendOriginal(statement.range[0]);
+          const start = ctx.script.length;
+          ctx.appendOriginal(statement.range[1]);
+          ctx.addCompanionBlank(start, ctx.script.length);
+        },
+      };
+      continue;
+    }
+    if (
+      statement.type !== "ExportNamedDeclaration" ||
+      statement.exportKind === "type"
+    ) {
+      continue;
+    }
+    // Only the `export` keyword, so that the transforms in the declaration still apply.
+    const end = statement.declaration?.range[0] ?? statement.range[1];
+    yield {
+      node: { range: [statement.range[0], end] } as TSESTree.Node,
+      transform: (ctx) => {
+        ctx.appendOriginal(statement.range[0]);
+        const start = ctx.script.length;
+        ctx.appendOriginal(end);
+        ctx.addCompanionBlank(start, ctx.script.length);
+      },
+    };
+  }
 }
 
 function hasExportDeclaration(ast: TSESParseForESLintResult["ast"]): boolean {
