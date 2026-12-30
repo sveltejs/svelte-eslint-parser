@@ -4,7 +4,7 @@ import type { NormalizedParserOptions } from "./parser-options.js";
 import { parseTemplateWithContext } from "./template.js";
 import { analyzeTypeScriptInSvelte } from "./typescript/analyze/index.js";
 import { resolveSvelteParseContextForSvelte } from "./svelte-parse-context.js";
-import { getInstanceScriptRange } from "./compat.js";
+import { getInstanceScriptRange, getModuleScriptRange } from "./compat.js";
 import { getDefaultTsconfigRootDir } from "./parser-object.js";
 
 /**
@@ -64,6 +64,7 @@ export function svelteToVirtualTypeScript(
         slots: ctx.slots,
         svelteParseContext,
         instanceScriptRange: getInstanceScriptRange(template.svelteAst),
+        moduleScriptRange: getModuleScriptRange(template.svelteAst),
         instanceGenerics: ctx.instanceGenerics,
         insertedSemicolonIndexes: scripts.insertedSemicolonIndexes,
       },
