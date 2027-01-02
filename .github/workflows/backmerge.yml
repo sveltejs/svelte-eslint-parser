@@ -1,0 +1,48 @@
+name: Backmerge v1 to main
+
+# Opens a PR to `main` (v2) for each PR merged into `v1`.
+# This uses `push` because GitHub blocks `pull_request_target` in public repositories by default.
+# `push` runs the workflow file of the pushed branch, so this file must be on `v1`.
+on:
+  push:
+    branches: [v1]
+
+permissions: {}
+
+jobs:
+  backmerge:
+    if: github.repository == 'sveltejs/svelte-eslint-parser'
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      # The release PR only has v1 versions and changelogs, so it is skipped.
+      - name: Find the merged PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          number=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '
+            [.[] | select(
+              .merged_at != null and
+              .base.ref == "v1" and
+              .head.label != "sveltejs:changeset-release/v1"
+            )][0].number // empty
+          ')
+          echo "Merged PR: ${number:-none}"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.pr.outputs.number != ''
+      - name: Create the backmerge PR
+        if: steps.pr.outputs.number != ''
+        uses: korthout/backport-action@9dce6d167545b056008566103faa694b173d3b3f # v5.1.0
+        with:
+          source_pr_number: ${{ steps.pr.outputs.number }}
+          target_branches: main
+          label_pattern: ""
+          branch_name: backmerge-${pull_number}-to-${target_branch}
+          pull_title: "${pull_title} (backmerge #${pull_number})"
+          pull_description: "Backmerge of #${pull_number} to `${target_branch}`."
+          # On conflict, open a draft PR with the conflict markers committed.
+          experimental: '{"conflict_resolution": "draft_commit_conflicts"}'
