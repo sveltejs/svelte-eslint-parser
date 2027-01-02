@@ -4687,3 +4687,36 @@ void maybe;`;
     );
   });
 });
+
+describeSvelte5("snippets inside `{#if}` blocks", () => {
+  it("are restored to function declarations in the AST and scopes", () => {
+    const source = `<script lang="ts">
+  let { value }: { value: string | number } = $props();
+</script>
+{#if value}{#snippet row(a: number /* c */)}{a}{value}{/snippet}{@render row(1)}{/if}`;
+    const result = parseComponent(source);
+    const variables = result.scopeManager.scopes.flatMap((scope) =>
+      scope.variables.filter((v) => v.name === "row"),
+    );
+    assert.strictEqual(variables.length, 1);
+    const [row] = variables;
+    assert.deepStrictEqual(
+      row.defs.map((def) => [def.type, def.node.type]),
+      [["FunctionName", "SvelteSnippetBlock"]],
+    );
+    assert.strictEqual(
+      source.slice(...(row.identifiers[0].range as [number, number])),
+      "row",
+    );
+    // Only the `{@render}`.
+    assert.strictEqual(row.references.length, 1);
+    assert.strictEqual(row.references[0].isWrite(), false);
+    assert.ok(
+      result.ast.tokens.every((t) => source.slice(...t.range) === t.value),
+    );
+    assert.deepStrictEqual(
+      result.ast.comments.map((c) => source.slice(...c.range)),
+      ["/* c */"],
+    );
+  });
+});
