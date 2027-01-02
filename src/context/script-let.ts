@@ -199,6 +199,16 @@ function getNodeRange(
   return [start, end];
 }
 
+/** Checks whether the node is inside an `{#if}` block. */
+function isInIfBlock(node: SvelteSnippetBlock): boolean {
+  let parent: SvelteNode | null = node.parent;
+  while (parent) {
+    if (parent.type === "SvelteIfBlock") return true;
+    parent = (parent as { parent?: SvelteNode | null }).parent ?? null;
+  }
+  return false;
+}
+
 type StatementNodeType = `${TSESTree.Statement["type"]}`;
 
 type RestoreCallback = {
@@ -865,13 +875,31 @@ export class ScriptLetContext {
       ? "return (null as unknown as import('svelte').Snippet)();}"
       : "}";
     const asyncPrefix = this.getAsyncPrefix();
+    // TypeScript drops the narrowing of an enclosing `{#if}` inside a hoisted
+    // function declaration, but keeps it inside a function expression. So use
+    // `const name = function (...) {...}` there, as svelte2tsx does. The name is
+    // blanked out before the parameters to keep their offsets.
+    const useExpression = isTypeScript && isInIfBlock(snippetBlock);
+    const prefix = useExpression
+      ? `const ${id.name}=function `
+      : `${asyncPrefix}function `;
+    if (useExpression) {
+      part = " ".repeat(id.name.length) + part.slice(id.name.length);
+    }
     const restore = this.appendScript(
-      `${asyncPrefix}function ${part}{`,
-      idRange[0] - asyncPrefix.length - 9,
+      `${prefix}${part}{`,
+      idRange[0] - prefix.length,
       scopeKind,
-      "FunctionDeclaration",
+      useExpression ? "VariableDeclaration" : "FunctionDeclaration",
       (st, tokens, comments, result) => {
-        const fnDecl = st as ESTree.FunctionDeclaration;
+        const fnDecl = useExpression
+          ? this.restoreSnippetDeclaration(
+              st as ESTree.VariableDeclaration,
+              idRange[0],
+              tokens,
+              result,
+            )
+          : (st as ESTree.FunctionDeclaration);
         const idNode = fnDecl.id;
         const params = [...fnDecl.params];
         const scope = result.getScope(fnDecl);
@@ -921,7 +949,62 @@ export class ScriptLetContext {
         fnDecl.params = [];
       },
     );
-    this.pushScope(restore, closeToken, scopeKind);
+    this.pushScope(
+      restore,
+      useExpression ? `${closeToken};` : closeToken,
+      scopeKind,
+    );
+  }
+
+  /**
+   * Turn `const name = function (...) {...};` emitted by `nestSnippetBlock`
+   * into what `function name(...) {...}` gives: nodes, tokens and scopes.
+   */
+  private restoreSnippetDeclaration(
+    declaration: ESTree.VariableDeclaration,
+    idStart: number,
+    tokens: Token[],
+    result: ScriptLetRestoreCallbackOption,
+  ): ESTree.FunctionDeclaration {
+    const declarator = declaration.declarations[0];
+    const id = declarator.id as ESTree.Identifier;
+    const fnDecl = declarator.init as unknown as ESTree.FunctionDeclaration;
+    const idToken = tokens[1];
+
+    const scope = result.getScope(fnDecl).upper!;
+    const variable = scope.set.get(id.name)!;
+    // Remove the reference of the initialization. `removeReference()` would
+    // also remove the variable.
+    for (const references of [scope.references, variable.references]) {
+      const index = references.findIndex((r) => r.identifier === id);
+      if (index >= 0) references.splice(index, 1);
+    }
+    for (const def of variable.defs) {
+      if (def.node === declarator) {
+        def.type = "FunctionName";
+        def.node = fnDecl;
+        def.parent = null;
+      }
+    }
+
+    fnDecl.type = "FunctionDeclaration";
+    fnDecl.id = id;
+    for (const target of [id, idToken]) {
+      const locs = this.ctx.getConvertLocation({
+        start: idStart,
+        end: idStart + id.name.length,
+      });
+      target.range = locs.range;
+      target.loc = locs.loc;
+    }
+
+    // `const name = function` -> `function name`
+    tokens.splice(0, 4, tokens[3], idToken);
+    tokens.pop(); // ;
+
+    // Disconnect the tree structure.
+    declaration.declarations = [];
+    return fnDecl;
   }
 
   /**
